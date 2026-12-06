@@ -18,6 +18,7 @@ import type { SkyState } from '../EnvironmentLighting.js';
 import { chunkKey } from '../../vanilla/core/Geometry.js';
 import { PostProcessor } from './post/PostProcessor.js';
 import { ShadowMap } from './post/ShadowMap.js';
+import { CAUSTIC_NOISE_UNIT, WATER_TOP_UNIT, WaterCaustics } from './WaterCaustics.js';
 import { argbFromRgb, computeFog } from './environment/FogState.js';
 import { complementSkyUniforms, setComplementSkyUniforms } from './environment/ComplementSky.js';
 
@@ -231,6 +232,9 @@ export class LevelRenderer {
   skyReflectionEffects = true;
   /** CLOUD_SHADOWS: cloud cover dims the direct sun term on terrain (A/B probe hook). */
   cloudShadowsEnabled = true;
+  /** C4 water caustics (pack shadow.glsl WATER_CAUSTIC_STYLE 3). A/B probe hook. */
+  causticsEnabled = true;
+  private readonly caustics: WaterCaustics;
   /** Wind clock shared with the volumetric-cloud pass (CloudParams.windTime). */
   cloudShadowWind: number | null = null;
   debugMode = 0;
@@ -254,9 +258,16 @@ export class LevelRenderer {
     this.post = new PostProcessor(gl);
     // 2048 is the task default; the quality tier re-sizes it in render().
     this.shadow = new ShadowMap(gl, 2048);
+    this.caustics = new WaterCaustics(gl, mc);
   }
 
   // ------------------------------------------------------- post-processing hooks
+
+  /** Pack uniform isEyeInWater: a fluid block at the camera eye (C4 colorPow branch). */
+  private eyeInWater(level: ClientLevel, camera: Camera): boolean {
+    const state = level.getBlockState(Math.floor(camera.x), Math.floor(camera.y), Math.floor(camera.z));
+    return this.mc.isLiquid(state) || this.mc.hasFluid(state);
+  }
 
   /** Shader quality tier: off / low / medium / high / ultra (OptionsBridge reads this). */
   get shaderQuality(): string { return this.post.quality; }
@@ -420,6 +431,7 @@ export class LevelRenderer {
         if (!chunk || !chunk.dirty) continue;
         if (!this.neighboursReady(level, chunk, cx, cz, r, started)) continue;
         chunk.dirty = false;
+        this.caustics.invalidateChunk(chunk.x, chunk.z);
         this.waitingSince.delete(chunk);
         let surface = 32767;
         if (chunk.surfaceHeight) {
@@ -1253,6 +1265,10 @@ export class LevelRenderer {
       this.post.setCloudSource(null);
     }
 
+    // C4 water caustics: column map of the highest water surface + the generated gaux4.rg field.
+    this.caustics.update(level, camera.x, camera.z);
+    this.caustics.bind();
+
     this.terrain.use();
     this.terrain.setMat4('uViewProj', this.viewProj);
     this.terrain.set3f('uFogColor', fog.color[0], fog.color[1], fog.color[2]);
@@ -1276,6 +1292,13 @@ export class LevelRenderer {
     this.terrain.set1f('uCloudAltitude', 192.33);
     this.terrain.set1f('uCloudWind', this.cloudShadowWind ?? performance.now() / 1000);
     this.terrain.set1i('uCloudShadows', this.cloudShadowsEnabled ? 1 : 0);
+    // C4: caustics only run with the shader pipeline on; the samplers stay bound for both passes.
+    this.terrain.set1i('uCaustics', this.causticsEnabled && this.post.enabled ? 1 : 0);
+    this.terrain.set1i('uWaterTops', WATER_TOP_UNIT);
+    this.terrain.set1i('uCausticNoise', CAUSTIC_NOISE_UNIT);
+    const topsRect = this.caustics.rect;
+    this.terrain.set4f('uWaterTopsRect', topsRect.minX, topsRect.minZ, topsRect.size, 0);
+    this.terrain.set1i('uEyeInWater', this.eyeInWater(level, camera) ? 1 : 0);
     // Direct sun / moon term is only enabled when a shadow map was rendered this frame; with
     // uUseShadows = 0 the fragment shader keeps the exact vanilla lightmap result.
     this.terrain.set1i('uUseShadows', this.shadowsActive ? 1 : 0);
@@ -1351,6 +1374,8 @@ export class LevelRenderer {
     this.terrain.set3f('uCameraPos', camera.x, camera.y, camera.z);
     // uDebug / uUseShadows are int uniforms: uniform1f on them raises GL_INVALID_OPERATION.
     this.terrain.set1i('uDebug', this.debugMode);
+    // Water surfaces and other translucent blocks never take the caustic chain (opaque only).
+    this.terrain.set1i('uCaustics', 0);
     this.terrain.set1i('uUseShadows', this.shadowsActive ? 1 : 0);
     this.terrain.setMat4('uLightViewProj', this.shadow.cascadeMatrix(0));
     this.terrain.setMat4('uLightViewProj1', this.shadow.cascadeMatrix(1));

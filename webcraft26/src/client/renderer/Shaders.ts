@@ -140,6 +140,18 @@ uniform float uCloudAltitude;
 uniform float uCloudWind;
 uniform int uCloudShadows;
 
+// Water caustics (C4): Complementary Reimagined program/shadow.glsl:114-142 replaces the shadow
+// colour of water with an animated pattern. uWaterTops is a 1-texel-per-column R32F map of the
+// highest water surface inside the window (uWaterTopsRect = minX, minZ, size); uCausticNoise is the
+// generated stand-in for the pack's gaux4.rg (WaterCaustics.ts). uCaustics = 0 keeps the vanilla
+// light: icon atlas, translucent pass, shaders off.
+uniform int uCaustics;
+uniform sampler2D uWaterTops;
+uniform vec4 uWaterTopsRect;
+uniform sampler2D uCausticNoise;
+// Camera eye inside a fluid (pack uniform isEyeInWater): only changes colorPow below.
+uniform int uEyeInWater;
+
 // Complementary Reimagined r5.9.3 sky model, shared with the sky pass (see ComplementSky.ts).
 ${COMPLEMENT_SKY_GLSL}
 ${BAYER_GLSL}
@@ -201,6 +213,28 @@ float getCloudShadow(vec3 worldPos) {
   // sqrt3(1 - |EdotL|) with the pack's sqrt3(x) = 1 - (1 - x)^8.
   cloudSample *= 1.0 - pow(abs(uSunDir.x), 8.0);
   return 1.0 - 0.85 * cloudSample;
+}
+
+/**
+ * Complementary Reimagined r5.9.3 program/shadow.glsl:124-137 (WATER_CAUSTIC_STYLE 3): the water
+ * shadow colour is replaced by an animated pattern built from finite differences of gaux4.rg at
+ * two world scales drifting in opposite directions. gaux4 = lib/textures/cloud-water.png
+ * (shaders.properties:233); WaterCaustics.ts generates an equivalent rg field because the pack
+ * asset is not redistributed. causticWind = frameTimeCounter * WATER_SPEED_MULT (1.10,
+ * common.glsl:82) * 0.035.
+ */
+vec3 waterCaustic(vec2 surfaceXZ, float time) {
+  const float CMULT = 14.0;
+  const float OFFSET = 0.001;
+  vec2 causticWind = vec2(0.0, time * 1.10 * 0.035);
+  vec2 cPos1 = surfaceXZ * 0.08 + causticWind;
+  vec2 cPos2 = surfaceXZ * 0.06 - causticWind;
+  float caustic = 0.0;
+  caustic += dot(texture(uCausticNoise, cPos1 + vec2(OFFSET, 0.0)).rg, vec2(CMULT))
+           - dot(texture(uCausticNoise, cPos1 - vec2(OFFSET, 0.0)).rg, vec2(CMULT));
+  caustic += dot(texture(uCausticNoise, cPos2 + vec2(0.0, OFFSET)).rg, vec2(CMULT))
+           - dot(texture(uCausticNoise, cPos2 - vec2(0.0, OFFSET)).rg, vec2(CMULT));
+  return vec3(clamp(caustic * 0.8 + 0.35, 0.0, 1.0) * 0.65 + 0.35);
 }
 
 /**
@@ -341,8 +375,41 @@ void main() {
   vec3 light = texture(uLightmap, lightUV).rgb;
   vec3 skyLight = texture(uLightmap, vec2(0.5 / 16.0, (vLight.x + 0.5) / 16.0)).rgb;
   vec3 blockLight = max(light - skyLight, vec3(0.0));
+  // C4: light that crossed a water surface is replaced by the pack's caustic chain. causticMul
+  // stays 1 above water, outside the column-map window and with uCaustics off.
+  vec3 causticMul = vec3(1.0);
+  if (uCaustics == 1 && uTranslucent < 0.5) {
+    vec2 cuv = (vWorldPos.xz - uWaterTopsRect.xy) / uWaterTopsRect.z;
+    if (cuv.x >= 0.0 && cuv.x < 1.0 && cuv.y >= 0.0 && cuv.y < 1.0) {
+      float waterTop = texture(uWaterTops, cuv).r;
+      if (vWorldPos.y < waterTop) {
+        // The pack anchors the pattern where the light ray enters the water (the shadow-map texel of
+        // the water surface); the same point from the fragment along the sun direction.
+        float toSurface = (waterTop - vWorldPos.y) / max(uSunDir.y, 0.05);
+        vec3 c = waterCaustic(vWorldPos.xz + uSunDir.xz * toSurface, uWaveTime);
+        // shadow.glsl:144-152: WATERCOLOR_MODE 3 (>= 2) multiplies the water quad's biome tint
+        // (glColor), which the opaque terrain pass does not carry, so the pack's mode < 2 constant
+        // is used; the shared tint and the 0.75 gamma / 0.5 scale follow unchanged.
+        c *= vec3(0.3, 0.45, 0.9);
+        c *= vec3(0.6, 0.8, 1.1);
+        c = pow(c, vec3(0.75)) * 0.5;
+        // shadowSampling.glsl:20-27 + GetShadow:117-118: the shadow colour buffer is stored 10x
+        // lower ("423HDSS: ... to allow for water shadows going above 1.0") and re-expanded before
+        // it multiplies the light: shadowcol *= colorMult; shadowcol = pow(shadowcol, colorPow).
+        // pow1_5(x) = x - x * (1 - x)^2 (commonFunctions.glsl:180). lightmap.y is the sky light.
+        float lightmapY = vLight.x / 15.0;
+        float lightmapY2 = lightmapY * lightmapY;
+        float colorMult = 2.5 + 5.5 * (lightmapY - lightmapY * (1.0 - lightmapY) * (1.0 - lightmapY))
+          + 2.0 * lightmapY2;
+        float colorPow = mix(1.5 + 0.5 * float(uEyeInWater == 0), 0.5, lightmapY2 * lightmapY2);
+        causticMul = pow(c * colorMult, vec3(colorPow));
+      }
+    }
+  }
+  // uDebug 21 shows the caustic multiplier: the pack chain (blue-ish, <= 0.5) under water, 1.0 above.
+  if (uDebug == 21 && uTranslucent < 0.5) { fragColor = vec4(causticMul, 1.0); return; }
   vec3 albedo = tex.rgb * vColor.rgb;
-  vec3 color = albedo * (blockLight + skyLight);
+  vec3 color = albedo * (blockLight + skyLight * causticMul);
   if (uDebug == 9) { fragColor = vec4(light, 1.0); return; }
   if (uDebug == 10) { fragColor = vec4(vColor.rgb, 1.0); return; }
   float alpha = tex.a * (uTranslucent > 0.5 ? vColor.a : 1.0);
@@ -377,7 +444,7 @@ void main() {
       // SUN's elevation (not uSunDir, which is the moon at night), so the night lightmap is untouched.
       float sunUp = uShadowDay;
       float shadow = mix(1.0, mix(0.55, 1.0, lit), skyMask * ndl * sunUp);
-      color = albedo * (blockLight + skyLight * shadow);
+      color = albedo * (blockLight + skyLight * causticMul * shadow);
     }
   }
 
@@ -393,7 +460,7 @@ void main() {
       float rim = pow(max(dot(viewDir, -uSunDir), 0.0), 3.0)
         * 0.15 * uSunVisibility * (1.0 - uRainFactor * uRainFactor);
       rim *= smoothstep(0.0, 0.55, vLight.x / 15.0) * uShadowDay;
-      color += albedo * uSunColor * rim * foliage;
+      color += albedo * uSunColor * rim * foliage * causticMul;
     }
   }
 
