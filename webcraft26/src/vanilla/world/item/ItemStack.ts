@@ -20,6 +20,8 @@ export interface ItemComponents {
   unbreakable?: boolean;
   /** Potion item component: potion id ("water", "swiftness", "long_swiftness", ...). */
   potion?: string;
+  /** 26.2 minecraft:charged_projectiles (CrossbowItem): loaded arrow item names. */
+  chargedProjectiles?: string[];
 }
 
 export interface ItemStackNBT {

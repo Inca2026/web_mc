@@ -29,6 +29,8 @@ export class Arrow extends Entity {
   knockback = 0;
   /** Flame: set the target on fire for 100 ticks (5 s). */
   flame = false;
+  /** Piercing enchantment level (CrossbowItem): pass through 1 + level mobs. */
+  piercing = 0;
 
   constructor(level: ClientLevel, x: number, y: number, z: number) {
     super(entityType('arrow'), level);
@@ -83,12 +85,14 @@ export class Arrow extends Entity {
       if (e === this || e === this.owner || e.isRemoved() || !e.isAlive()) continue;
       if (!(e instanceof LivingEntity)) continue;
       if (!this.segmentHits(e, oldX, oldY, oldZ)) continue;
+      // Piercing arrows keep flying through up to 1 + level mobs; each hit
+      // reduces the remaining pierce count (AbstractArrow.doPostHurtEffects).
       if (e.hurt(this.damage, this.owner)) {
         this.applyPotionEffects(e);
-        // Punch knockback + Flame (Arrow.onHitEntity).
         if (this.knockback > 0) e.knockback(this.knockback * 0.6, this.vx, this.vz);
         if (this.flame) e.setOnFire(100);
       }
+      if (this.piercing > 0) { this.piercing--; continue; }
       this.remove();
       return;
     }

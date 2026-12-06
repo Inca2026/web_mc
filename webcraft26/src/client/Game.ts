@@ -463,6 +463,11 @@ export class Game {
   /** A10: trident uses a charge-up throw (TridentItem.releaseUsing needs >= 10 ticks). */
   private tridentCharging = false;
   private tridentCharge = 0;
+  /** A10 mace: a smash hit cancels fall damage for this landing. */
+  private maceSmashLanded = false;
+  /** A10 crossbow: charge ticks while held; fires on use when loaded. */
+  private crossbowCharging = false;
+  private crossbowCharge = 0;
   /** Consumable eating: remaining ticks of holding the food, 0 = not eating. */
   private eatingRemaining = 0;
   /** The item's Consumable.consumeTicks (drives the first-person eat pose). */
@@ -2889,6 +2894,8 @@ export class Game {
       this.bowCharge = 0;
       this.tridentCharging = false;
       this.tridentCharge = 0;
+      this.crossbowCharging = false;
+      this.crossbowCharge = 0;
       this.screens.setModifiers(0);
       this.screens.onMouse(0, 0, -1, 'cancel', 0, 0);
     });
@@ -3126,13 +3133,35 @@ export class Game {
       && !this.player.flying && !this.player.inWater && !this.survival.hasEffect('blindness');
     const sprintAttack = this.player.sprinting && scale > 0.9;
 
-    let damage = this.meleeDamage(stack, target) * (0.2 + 0.8 * scale * scale);
-    if (crit) damage *= 1.5;
+    // MaceItem.canSmashAttack / getAttackDamageBonus (Horizon mace.rs:101-124):
+    // a falling, non-flying player adds a fall-distance bonus that REPLACES the
+    // charge scaling; Density (smash_damage_per_fallen_block) adds level * fall.
+    const fall = this.player.fallDistance;
+    const smash = name === 'mace' && fall > 1.5 && !this.player.flying;
+    let damage = smash
+      ? this.meleeDamage(stack, target) + this.maceSmashBonus(stack, fall)
+      : this.meleeDamage(stack, target) * (0.2 + 0.8 * scale * scale);
+    if (crit && !smash) damage *= 1.5;
 
     const knockbackLevel = stack.getEnchantmentLevel('knockback');
     const fireAspect = stack.getEnchantmentLevel('fire_aspect');
     const attacked = target.hurt(damage, this.entityManager.getPlayerTarget());
     if (!attacked) return;
+
+    // MaceItem.doSmashAttack: cancel this landing's fall damage, push nearby
+    // entities in a 3.5-block radius (0.7 power; 2x when fall > 5).
+    if (smash) {
+      this.maceSmashLanded = true;
+      const px = this.player.pos.x, py = this.player.pos.y, pz = this.player.pos.z;
+      const heavy = fall > 5 ? 2 : 1;
+      for (const e of this.entityManager.getEntities()) {
+        if (e === target || !(e instanceof LivingEntity) || !e.isAlive()) continue;
+        const dx = e.x - px, dz = e.z - pz;
+        if (Math.hypot(dx, dz) > 3.5 || Math.abs(e.y - py) > 3.5) continue;
+        e.knockback(0.7 * heavy, dx, dz);
+      }
+      this.sounds.play('entity.player.attack.strong', px, py, pz, 1.2, 0.8);
+    }
 
     this.stats.award('custom', 'damage_dealt', Math.round(damage * 10));
 
@@ -4740,6 +4769,19 @@ export class Game {
     return damage;
   }
 
+  /**
+   * MaceItem.getAttackDamageBonus (Horizon mace.rs:106-124): fall <=3 -> 4*fall;
+   * <=8 -> 12+2*(fall-3); else 22+fall-8. Density adds level*fall.
+   */
+  private maceSmashBonus(stack: ItemStack, fall: number): number {
+    const base = fall <= 3 ? 4 * fall
+      : fall <= 8 ? 12 + 2 * (fall - 3)
+      : 22 + fall - 8;
+    const density = stack.getEnchantmentLevel('density')
+      + stack.getEnchantmentLevel('smash_damage_per_fallen_block');
+    return base + density * fall;
+  }
+
   /** VehicleEntity.hurtServer for boats: damage accumulates, 40 destroys. */
   private hitBoat(boat: Boat, damage: number): void {
     if (boat.hitBy(damage, this.options.gamemode === 'creative')) this.breakBoat(boat);
@@ -5037,7 +5079,7 @@ export class Game {
     const item = stack.item;
     if (!item) return false;
     const n = item.name;
-    if (n === 'bow' || n === 'trident' || n === 'fishing_rod' || n === 'egg' || n === 'potion'
+    if (n === 'bow' || n === 'trident' || n === 'crossbow' || n === 'fishing_rod' || n === 'egg' || n === 'potion'
       || n === 'splash_potion' || n === 'lingering_potion' || n === 'ender_pearl'
       || n === 'snowball' || n === 'experience_bottle'
       || n === 'bucket'
@@ -5059,6 +5101,8 @@ export class Game {
     this.bowCharge = 0;
     this.tridentCharging = false;
     this.tridentCharge = 0;
+    this.crossbowCharging = false;
+    this.crossbowCharge = 0;
     return true;
   }
 
@@ -5116,6 +5160,8 @@ export class Game {
     this.bowCharge = 0;
     this.tridentCharging = false;
     this.tridentCharge = 0;
+    this.crossbowCharging = false;
+    this.crossbowCharge = 0;
     this.shieldBlocking = false;
     this.useCooldown = 4;
     this.showItemName();
@@ -5137,6 +5183,16 @@ export class Game {
     if (held.item?.name === 'bow') {
       this.bowCharging = true;
       this.bowCharge = 0;
+      return;
+    }
+    // CrossbowItem.use: fire immediately when loaded, otherwise start charging.
+    if (held.item?.name === 'crossbow') {
+      if (held.components.chargedProjectiles && held.components.chargedProjectiles.length > 0) {
+        this.fireCrossbow(held);
+      } else {
+        this.crossbowCharging = true;
+        this.crossbowCharge = 0;
+      }
       return;
     }
     // TridentItem.use: start the throw charge (released on pointerup after >= 10 ticks).
@@ -6142,6 +6198,66 @@ export class Game {
     this.useCooldown = 4;
   }
 
+  /**
+   * A10 CrossbowItem: after crossbow_charge_time ticks, take one arrow (three with
+   * Multishot) from the inventory into the charged_projectiles component. Horizon
+   * crossbow.rs:249-296.
+   */
+  private loadCrossbow(stack: ItemStack): void {
+    this.crossbowCharging = false;
+    this.crossbowCharge = 0;
+    const multishot = stack.getEnchantmentLevel('multishot') > 0;
+    const wanted = multishot ? 3 : 1;
+    let arrowSlot = -1;
+    for (let i = 0; i < 36; i++) {
+      const st = this.survival.inventory.getItem(i);
+      if (!st.isEmpty() && (st.item?.name === 'arrow' || st.item?.name === 'tipped_arrow')) {
+        arrowSlot = i; break;
+      }
+    }
+    if (arrowSlot < 0 && this.options.gamemode !== 'creative') return;
+    if (arrowSlot >= 0 && this.options.gamemode !== 'creative') {
+      const count = this.survival.inventory.getItem(arrowSlot).count;
+      this.survival.inventory.removeItem(arrowSlot, Math.min(count, wanted));
+    }
+    stack.components.chargedProjectiles = Array(wanted).fill('arrow');
+    this.sounds.play('item.crossbow.loading_end', this.player.pos.x, this.player.pos.y, this.player.pos.z, 1, 1);
+  }
+
+  /**
+   * A10 CrossbowItem.performShooting (Horizon crossbow.rs:303-410): speed 3.15,
+   * base damage 2 (+ crit), Multishot fans ±10 degrees, Piercing passes through.
+   */
+  private fireCrossbow(stack: ItemStack): void {
+    const loaded = stack.components.chargedProjectiles ?? [];
+    if (loaded.length === 0) return;
+    stack.components.chargedProjectiles = [];
+    const eye = this.cameraEye();
+    const dir = this.lookVector();
+    const power = 3.15;
+    const pitch = stack.getEnchantmentLevel('piercing');
+    for (let i = 0; i < loaded.length; i++) {
+      // Multishot: angles 0 / +10 / -10 degrees around the look vector.
+      const angle = loaded.length === 3 ? (i - 1) * (10 * Math.PI / 180) : 0;
+      const cos = Math.cos(angle), sin = Math.sin(angle);
+      const dx = dir.x * cos - dir.z * sin;
+      const dz = dir.x * sin + dir.z * cos;
+      const arrow = new Arrow(this.level, eye.x + dx * 0.5, eye.y - 0.1, eye.z + dz * 0.5);
+      arrow.owner = this.entityManager.getPlayerTarget();
+      arrow.shoot(dx * power, dir.y * power, dz * power);
+      arrow.critical = true;
+      arrow.damage = Math.max(1, Math.round(2 * 1.5));
+      arrow.knockback = 0;
+      arrow.piercing = pitch;
+      this.entityManager.spawnEntity(arrow);
+    }
+    this.player.swingHand();
+    this.stats.award('used', 'crossbow', 1);
+    if (this.options.gamemode !== 'creative') stack.hurtAndBreak(1);
+    this.sounds.play('item.crossbow.shoot', this.player.pos.x, this.player.pos.y, this.player.pos.z, 1, 1);
+    this.useCooldown = 4;
+  }
+
   /** Block adjacent to the clicked face (0 down, 1 up, 2 north, 3 south, 4 west, 5 east). */
   private adjacentBlock(hit: { x: number; y: number; z: number; face: number }): { x: number; y: number; z: number } {
     switch (hit.face) {
@@ -6818,7 +6934,8 @@ export class Game {
     if (!this.survival.isDead && !wasOnGround && this.player.onGround && !this.player.flying
       && !this.player.inWater && !this.survival.hasEffect('slow_falling')) {
       const fall = Math.max(fallDistanceBefore, this.player.fallDistance);
-      if (fall > 0) this.survival.fallDamage(fall);
+      if (fall > 0 && !this.maceSmashLanded) this.survival.fallDamage(fall);
+      this.maceSmashLanded = false;
     }
 
     if (this.attackCooldown > 0) this.attackCooldown--;
@@ -6841,6 +6958,16 @@ export class Game {
       const held = this.survival.getSelectedStack();
       if (held.item?.name === 'trident') this.tridentCharge = Math.min(20, this.tridentCharge + 1);
       else { this.tridentCharging = false; this.tridentCharge = 0; }
+    }
+    if (this.crossbowCharging) {
+      const held = this.survival.getSelectedStack();
+      if (held.item?.name === 'crossbow') {
+        this.crossbowCharge++;
+        // CrossbowItem.onUseTick: charge_ticks = floor((1.25 - 0.25*QC)*20).
+        const qc = held.getEnchantmentLevel('quick_charge');
+        const need = Math.max(1, Math.floor((1.25 - 0.25 * qc) * 20));
+        if (this.crossbowCharge >= need) this.loadCrossbow(held);
+      } else { this.crossbowCharging = false; this.crossbowCharge = 0; }
     }
     if (this.itemNameTimer > 0) this.itemNameTimer--;
 
