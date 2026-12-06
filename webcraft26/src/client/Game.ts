@@ -58,6 +58,7 @@ import { Cat } from '../vanilla/world/entity/animal/Cat.js';
 import { Villager } from '../vanilla/world/entity/npc/Villager.js';
 import { WanderingTrader } from '../vanilla/world/entity/npc/WanderingTrader.js';
 import { WanderingTraderSpawner } from '../vanilla/world/entity/npc/WanderingTraderSpawner.js';
+import { SpawnerSystem } from '../vanilla/world/entity/SpawnerSystem.js';
 import { WanderingTraderTrades } from '../vanilla/world/entity/npc/WanderingTraderTrades.js';
 import { Llama } from '../vanilla/world/entity/animal/Llama.js';
 import { TraderLlama } from '../vanilla/world/entity/animal/TraderLlama.js';
@@ -316,6 +317,8 @@ export class Game {
 
   entityManager!: EntityManager;
   wanderingTraderSpawner!: WanderingTraderSpawner;
+  /** B4: client-side monster spawner block-entity simulation. */
+  spawnerSystem!: SpawnerSystem;
   entityRenderer!: EntityRenderDispatcher;
   /** Dropped block items drawn with real 3D block models (GROUND display transform). */
   worldItemRenderer!: WorldItemRenderer;
@@ -781,6 +784,7 @@ export class Game {
       getPlayer: () => this.entityManager.getPlayer(),
       spawn: (e) => this.entityManager.spawnEntity(e),
     });
+    this.spawnerSystem = new SpawnerSystem(this.level, this.entityManager, this.entityManager.random);
     // Client-side redstone: signal queries, wire power, diodes, buttons/plates and the
     // mechanisms they drive (lamp/door/trapdoor/gate/TNT). Hooks use the entity manager.
     this.redstone = new RedstoneSystem(this.level, this.mc, {
@@ -1917,6 +1921,7 @@ export class Game {
             rt.level.addChunksBulk([chunk]);
             this.restoreJukeboxRecords(chunk);
             this.restoreHopperStates(chunk);
+            this.restoreSpawners(chunk);
             rt.entityManager.markChunkKnown(chunk.x, chunk.z);
             continue;
           } catch (err) {
@@ -2115,6 +2120,7 @@ export class Game {
     for (const chunk of decoded) {
       this.restoreJukeboxRecords(chunk);
       this.restoreHopperStates(chunk);
+      this.restoreSpawners(chunk);
     }
     const count = this.level.addChunksBulk(decoded);
     // These chunks were generated (and their passive animals spawned) before the save;
@@ -2272,6 +2278,17 @@ export class Game {
     const [x, y, z] = key.split(',').map(Number);
     const ticks = Math.max(0, Math.floor((performance.now() - this.recordStartMs) / 50));
     this.writeJukeboxRecord(x, y, z, song, ticks);
+  }
+
+  /** B4: seed live spawner states from a decoded chunk's block entities. */
+  private restoreSpawners(chunk: LevelChunk): void {
+    for (const [packed, rec] of chunk.blockEntities) {
+      if (rec.type.replace(/^minecraft:/, '') !== 'spawner') continue;
+      const wx = chunk.x * 16 + (packed & 15);
+      const wz = chunk.z * 16 + ((packed >> 4) & 15);
+      const wy = ((packed >> 12) << 4) + ((packed >> 8) & 15);
+      this.spawnerSystem.restore(wx, wy, wz, rec.data);
+    }
   }
 
   /** Restores song/comparator state for every jukebox block entity in a decoded chunk. */
@@ -2541,6 +2558,7 @@ export class Game {
     this.persistJukeboxProgress();
     this.persistBlockContainers();
     this.persistHoppers();
+    this.spawnerSystem.persist();
     const pcx = Math.floor(this.player.pos.x) >> 4;
     const pcz = Math.floor(this.player.pos.z) >> 4;
     const radius = this.options.renderDistance + CHUNK_RETAIN_MARGIN;
@@ -3463,6 +3481,8 @@ export class Game {
   }
 
   private breakEffects(state: number, x: number, y: number, z: number): void {
+    // SpawnerBlock.onRemove: drop the block-entity state along with the block.
+    if (this.mc.blockOf(state).name === 'spawner') this.spawnerSystem.remove(x, y, z);
     // JukeboxBlock.onRemove: breaking the playing jukebox stops the record and pops the disc.
     if (this.mc.blockOf(state).name === 'jukebox') {
       const key = `${x},${y},${z}`;
@@ -5379,6 +5399,7 @@ export class Game {
     // CarvedPumpkinBlock.onPlace: the four-iron-block pattern creates a golem.
     this.trySpawnIronGolem(plan.x, plan.y, plan.z);
     if (item.block === 'hopper') this.ensureHopperState(plan.x, plan.y, plan.z);
+    if (item.block === 'spawner') this.spawnerSystem.place(plan.x, plan.y, plan.z);
     if (this.options.gamemode !== 'creative') this.survival.inventory.removeFromSelected(false);
   }
 
@@ -6847,6 +6868,9 @@ export class Game {
     this.tickSleep();
     this.tickVillageGolemSpawn();
     if (this.dimension === 'overworld') this.wanderingTraderSpawner.tick();
+    // B4: monster spawner block entities (200..799 tick delay, light/space rules).
+    this.spawnerSystem.playerPos = this.player.pos;
+    this.spawnerSystem.tick();
     this.survival.tickEnvironment(inLava, this.player.inWater, this.playerFireTicks > 0);
     // Container GUIs: open furnace menus cook one tick and mirror their progress into the screen.
     this.tickActiveMenu();
@@ -7000,6 +7024,7 @@ export class Game {
               this.level.addChunksBulk([chunk]);
               this.restoreJukeboxRecords(chunk);
               this.restoreHopperStates(chunk);
+              this.restoreSpawners(chunk);
               this.level.markDirtyAround(cx << 4, this.level.minY, cz << 4);
               this.entityManager.markChunkKnown(cx, cz);
               savedLoads++;
