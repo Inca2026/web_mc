@@ -187,6 +187,7 @@ export class EntityRenderDispatcher {
     this.renderers.set('ender_pearl', this.itemEntityRenderer);
     this.renderers.set('snowball', this.itemEntityRenderer);
     this.renderers.set('experience_bottle', this.itemEntityRenderer);
+    this.renderers.set('trident', this.itemEntityRenderer);
     // Block entities drawn through the entity batch (section meshes collect their positions).
     this.renderers.set('chest_block', new ChestBlockEntityRenderer());
 

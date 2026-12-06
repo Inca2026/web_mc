@@ -42,6 +42,7 @@ import { ThrownPotion } from '../vanilla/world/entity/projectile/ThrownPotion.js
 import { EnderPearl } from '../vanilla/world/entity/projectile/EnderPearl.js';
 import { Snowball } from '../vanilla/world/entity/projectile/Snowball.js';
 import { ThrownExperienceBottle } from '../vanilla/world/entity/projectile/ThrownExperienceBottle.js';
+import { ThrownTrident } from '../vanilla/world/entity/projectile/ThrownTrident.js';
 import { DEG_TO_RAD } from '../vanilla/core/Mth.js';
 import { AreaEffectCloud } from '../vanilla/world/entity/AreaEffectCloud.js';
 import { RedstoneSystem } from '../vanilla/world/redstone/RedstoneSystem.js';
@@ -456,6 +457,9 @@ export class Game {
   private useCooldown = 0;
   private bowCharging = false;
   private bowCharge = 0;
+  /** A10: trident uses a charge-up throw (TridentItem.releaseUsing needs >= 10 ticks). */
+  private tridentCharging = false;
+  private tridentCharge = 0;
   /** Consumable eating: remaining ticks of holding the food, 0 = not eating. */
   private eatingRemaining = 0;
   /** The item's Consumable.consumeTicks (drives the first-person eat pose). */
@@ -2865,6 +2869,8 @@ export class Game {
       this.shieldBlocking = false;
       this.bowCharging = false;
       this.bowCharge = 0;
+      this.tridentCharging = false;
+      this.tridentCharge = 0;
       this.screens.setModifiers(0);
       this.screens.onMouse(0, 0, -1, 'cancel', 0, 0);
     });
@@ -2893,7 +2899,7 @@ export class Game {
       if (e.button === 2) {
         this.rightMouseDown = false;
         this.shieldBlocking = false;
-        if (!this.screens.current) this.releaseBow();
+        if (!this.screens.current) { this.releaseBow(); this.releaseTrident(); }
       }
       if (this.screens.current) {
         this.screens.onMouse(e.clientX, e.clientY, e.button, 'up', 0, modifiers(e));
@@ -5011,7 +5017,7 @@ export class Game {
     const item = stack.item;
     if (!item) return false;
     const n = item.name;
-    if (n === 'bow' || n === 'fishing_rod' || n === 'egg' || n === 'potion'
+    if (n === 'bow' || n === 'trident' || n === 'fishing_rod' || n === 'egg' || n === 'potion'
       || n === 'splash_potion' || n === 'lingering_potion' || n === 'ender_pearl'
       || n === 'snowball' || n === 'experience_bottle'
       || n === 'bucket'
@@ -5031,6 +5037,8 @@ export class Game {
     this.shieldBlocking = true;
     this.bowCharging = false;
     this.bowCharge = 0;
+    this.tridentCharging = false;
+    this.tridentCharge = 0;
     return true;
   }
 
@@ -5086,6 +5094,8 @@ export class Game {
     // The use action belongs to the old stack; drop it like Player.stopUsingItem.
     this.bowCharging = false;
     this.bowCharge = 0;
+    this.tridentCharging = false;
+    this.tridentCharge = 0;
     this.shieldBlocking = false;
     this.useCooldown = 4;
     this.showItemName();
@@ -5107,6 +5117,15 @@ export class Game {
     if (held.item?.name === 'bow') {
       this.bowCharging = true;
       this.bowCharge = 0;
+      return;
+    }
+    // TridentItem.use: start the throw charge (released on pointerup after >= 10 ticks).
+    if (held.item?.name === 'trident') {
+      // TridentItem.use returns FAIL when one more use would break it.
+      if ((held.components.damage ?? 0) < held.getMaxDamage() - 1) {
+        this.tridentCharging = true;
+        this.tridentCharge = 0;
+      }
       return;
     }
     // FishingRodItem.use: cast a bobber, or reel the active one in.
@@ -6052,6 +6071,56 @@ export class Game {
     this.useCooldown = 4;
   }
 
+  /**
+   * A10: TridentItem.releaseUsing (Horizon trident.rs:140-271). Charge >= 10 ticks,
+   * speed 2.5, base damage 8 (+ Impaling vs aquatic), then in survival the stack
+   * leaves the hand. Loyalty returns it to the player; otherwise it drops on rest.
+   */
+  private releaseTrident(): void {
+    if (!this.tridentCharging) return;
+    this.tridentCharging = false;
+    const charge = this.tridentCharge;
+    this.tridentCharge = 0;
+    if (charge < 10 || this.screens.current || !this.mouseLocked) return;
+    const held = this.survival.getSelectedStack();
+    if (held.item?.name !== 'trident') return;
+    if ((held.components.damage ?? 0) >= held.getMaxDamage() - 1) return;
+    const loyalty = held.getEnchantmentLevel('loyalty');
+    const riptide = held.getEnchantmentLevel('riptide');
+    // Riptide needs water/rain (Horizon trident.rs:171-190); without a fluid
+    // model for the player's splash pose this branch stays a no-op for now.
+    if (riptide > 0) return;
+
+    const eye = this.cameraEye();
+    const dir = this.lookVector();
+    const trident = new ThrownTrident(this.level, eye.x + dir.x * 0.3, eye.y - 0.1, eye.z + dir.z * 0.3);
+    trident.owner = this.entityManager.getPlayerTarget();
+    trident.stack = held.copy();
+    trident.loyalty = loyalty;
+    trident.damage = 8;
+    const speed = 2.5;
+    trident.shoot(dir.x * speed, dir.y * speed, dir.z * speed);
+    trident.onReturn = (stack) => {
+      const slot = this.survival.inventory.findSlotMatchingItem(stack);
+      if (slot >= 0) this.survival.inventory.setItem(slot, stack);
+      else this.survival.inventory.add(stack);
+    };
+    trident.onDrop = (stack, x, y, z) => {
+      this.entityManager.spawnEntity(new ItemEntity(this.level, x, y, z, stack));
+    };
+    this.entityManager.spawnEntity(trident);
+    this.player.swingHand();
+    this.stats.award('used', 'trident', 1);
+    if (this.options.gamemode !== 'creative') {
+      // One durability is spent on the thrown copy (hurtWithoutBreaking, Unbreaking applies),
+      // then the hand stack is consumed like every other thrown item.
+      trident.stack?.hurtAndBreak(1);
+      this.survival.inventory.removeFromSelected(false);
+    }
+    this.sounds.play('entity.arrow.shoot', eye.x, eye.y, eye.z, 1, 1);
+    this.useCooldown = 4;
+  }
+
   /** Block adjacent to the clicked face (0 down, 1 up, 2 north, 3 south, 4 west, 5 east). */
   private adjacentBlock(hit: { x: number; y: number; z: number; face: number }): { x: number; y: number; z: number } {
     switch (hit.face) {
@@ -6746,6 +6815,11 @@ export class Game {
       const held = this.survival.getSelectedStack();
       if (held.item?.name === 'bow') this.bowCharge = Math.min(20, this.bowCharge + 1);
       else { this.bowCharging = false; this.bowCharge = 0; }
+    }
+    if (this.tridentCharging) {
+      const held = this.survival.getSelectedStack();
+      if (held.item?.name === 'trident') this.tridentCharge = Math.min(20, this.tridentCharge + 1);
+      else { this.tridentCharging = false; this.tridentCharge = 0; }
     }
     if (this.itemNameTimer > 0) this.itemNameTimer--;
 
