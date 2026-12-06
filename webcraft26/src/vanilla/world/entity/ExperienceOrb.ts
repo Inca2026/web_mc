@@ -26,14 +26,16 @@ export class ExperienceOrb extends Entity {
   tick(): void {
     this.baseTick();
     this.age++;
-    // light gravity and drag (vanilla ExperienceOrb)
-    this.vy = (this.vy - 0.03) * 0.98;
-    this.vx *= 0.98; this.vz *= 0.98;
-    if (this.onGround) { this.vx *= 0.6; this.vz *= 0.6; }
-    // followNearbyPlayer (ExperienceOrb.java#L157-177): acquire the nearest player
-    // within 8 blocks (getNearestPlayer), keep following until distanceToSqr > 64;
-    // attraction = normalize(delta) * power^2 * 0.1 with power = 1 - dist/8 toward the
-    // eye-height midpoint, no distance gate while following.
+    // ExperienceOrb.tick (ExperienceOrb.java:105-143): gravity only while not
+    // colliding; attraction is added to velocity BEFORE move; drag (0.98, and
+    // the ground block's friction) is applied AFTER move. The old order applied
+    // friction first, so a landed orb's 0.6 ground friction ate the small
+    // attraction each tick and it froze ~7 blocks from the player forever.
+    if (!this.onGround) this.vy -= 0.03;
+
+    // followNearbyPlayer (ExperienceOrb.java:157-177): acquire the nearest player
+    // within 8 blocks, keep until distanceToSqr > 64; attraction toward the
+    // eye-height midpoint = normalize(delta) * (1 - dist/8)^2 * 0.1.
     const world = this.world;
     const p = world ? world.getPlayer() : null;
     if (p) {
@@ -50,7 +52,15 @@ export class ExperienceOrb extends Entity {
         this.vz += dz * k;
       }
     }
+
+    const fallSpeed = this.vy;
     this.move(this.vx, this.vy, this.vz);
+    // getAirDrag 0.98; on ground multiply by the block friction (stone default 0.6).
+    let friction = 0.98;
+    if (this.onGround) friction *= 0.6;
+    this.vx *= friction; this.vy *= friction; this.vz *= friction;
+    // Bounce on landing: verticalCollisionBelow && fallSpeed < -gravity -> -fallSpeed*0.4.
+    if (this.onGround && fallSpeed < -0.03) this.vy = -fallSpeed * 0.4;
     if (this.age > 6000) this.remove();
   }
 }
