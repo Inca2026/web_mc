@@ -73,6 +73,8 @@ export interface FeatureContext {
   biomeHasPrecipitation(biomeId: number): boolean;
   /** Bare block name of a state id. */
   blockName(state: number): string;
+  /** World seed, for features whose layout is global (e.g. EndSpikeFeature). */
+  readonly worldSeed: bigint;
 }
 
 /**
@@ -113,6 +115,7 @@ export class FeaturePlacer implements FeatureContext {
     biomeHas: (biomeId: number, featureName: string) => boolean,
     temperature: (biomeId: number) => number,
     precipitation: (biomeId: number) => boolean,
+    readonly worldSeed: bigint = 0n,
   ) {
     this.mc = mc;
     this.tags = tags;

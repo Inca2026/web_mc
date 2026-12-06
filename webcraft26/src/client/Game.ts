@@ -266,7 +266,7 @@ function weaponAttackDelayTicks(name: string): number {
   return speed > 0 ? 20 / speed : 5;
 }
 
-type DimensionId = 'overworld' | 'nether';
+type DimensionId = 'overworld' | 'nether' | 'end';
 
 /**
  * Everything that belongs to one dimension. The vanilla client keeps one ClientLevel per
@@ -1821,8 +1821,8 @@ export class Game {
     });
     const provider = new ChunkProvider(this.mc, this.seedBig, this.options.workers, id);
     void provider.init('/mc');
-    // The nether dimension type has no weather; keep rain/thunder off in that level.
-    if (id === 'nether') level.setRainOverride(0);
+    // Nether and End dimension types have no weather; keep rain/thunder off.
+    if (id === 'nether' || id === 'end') level.setRainOverride(0);
 
     const source = this.entityManager;
     const entityManager = new EntityManager(level, this.player, this.seedBig, {
@@ -2069,9 +2069,9 @@ export class Game {
     // seconds on long-played worlds ("Opening world save 99%" / page not responding).
     this.loadedChunkKeys = new Set(loaded.chunkKeys);
     const savedView = loaded.player ? PlayerData.fromNbt(loaded.player) : null;
+    const savedDimName = (savedView?.extra as { dimension?: unknown } | undefined)?.dimension;
     const savedDimension: DimensionId =
-      (savedView?.extra as { dimension?: unknown } | undefined)?.dimension === 'nether'
-        ? 'nether' : 'overworld';
+      savedDimName === 'nether' ? 'nether' : savedDimName === 'end' ? 'end' : 'overworld';
     // Every dimension runtime must know which chunks this save owns, otherwise returning
     // to a parked overworld would regenerate pristine terrain over the player's edits.
     for (const r of this.dimensions.values()) {
@@ -6804,6 +6804,10 @@ export class Game {
         return n;
       },
       setDaylightCycle: (on) => { this.daylightCycle = on; },
+      changeDimension: (id) => {
+        const target = id as DimensionId;
+        void this.switchDimension(target, { x: 0, y: 68, z: 0 });
+      },
     };
   }
 

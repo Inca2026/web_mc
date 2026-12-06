@@ -39,6 +39,7 @@ import {
   ClimateSampler,
   MultiNoiseBiomeSource,
 } from './biome/Climate.js';
+import { EndBiomeSource } from './biome/EndBiomeSource.js';
 import { parseSurfaceRule, RuleJson, RuleNode, SurfaceSystem } from './surface/SurfaceRules.js';
 import { FluidPicker, FluidStatus } from './aquifer/Aquifer.js';
 import { CarverEngine, type CarveChunkStats, type ConfiguredCarverJson } from './carver/Carvers.js';
@@ -202,7 +203,7 @@ export class NoiseChunkGenerator {
   private readonly baseInterpolated: InterpolatedDF | null;
   private readonly preliminarySurfaceLevel: DensityFunction;
   private readonly sampler: ClimateSampler;
-  private readonly biomeSource: MultiNoiseBiomeSource;
+  private readonly biomeSource: MultiNoiseBiomeSource | EndBiomeSource;
   private readonly biomes: BiomeTable;
   private readonly surface: SurfaceSystem;
   private readonly surfaceRule: RuleNode;
@@ -266,14 +267,15 @@ export class NoiseChunkGenerator {
     this.worldSeed = seed;
     const key = preset.includes(':') ? preset : `minecraft:${preset}`;
     const presetKey = preset.includes(':') ? preset.slice(preset.indexOf(':') + 1) : preset;
-    // The nether dimension has no villages/structures in the overworld generator, and its
-    // noise preset is the only thing that differs here.
+    // Overworld structures are disabled in the nether and the End: neither has
+    // villages/temples/shipwrecks. The End gets its own feature (end_spike) instead.
     const isNether = presetKey === 'nether';
+    const hasOverworldStructures = !isNether && presetKey !== 'end';
     const settings = data.noiseSettings[preset] ?? data.noiseSettings[presetKey] ?? data.noiseSettings[key];
     if (!settings) throw new Error(`unknown noise preset ${preset}`);
     this.settings = settings;
     const jigsawData = extractJigsawData(data as unknown as Record<string, unknown>);
-    this.jigsawStructureGenerator = features && !isNether && structureAssets && jigsawData.sets.length > 0
+    this.jigsawStructureGenerator = features && hasOverworldStructures && structureAssets && jigsawData.sets.length > 0
       ? new JigsawStructuresGenerator(
         mc, jigsawData, structureAssets, seed,
         settings.noise.min_y, settings.noise.min_y + settings.noise.height,
@@ -284,10 +286,10 @@ export class NoiseChunkGenerator {
         (x, y, z) => this.biomeName(this.getBiome(x, y, z)),
       )
       : null;
-    this.villageGenerator = features && !isNether && !this.jigsawStructureGenerator
+    this.villageGenerator = features && hasOverworldStructures && !this.jigsawStructureGenerator
       ? new VillageGenerator(mc, settings.sea_level, settings.noise.min_y, settings.noise.min_y + settings.noise.height)
       : null as unknown as VillageGenerator;
-    this.swampHutGenerator = features && !isNether && structureAssets
+    this.swampHutGenerator = features && hasOverworldStructures && structureAssets
       ? new SwampHutStructureGenerator(
         mc, data as unknown as StructureWorldgenJson, structureAssets.biomeTags, seed,
         settings.noise.min_y, settings.noise.min_y + settings.noise.height, settings.sea_level,
@@ -295,7 +297,7 @@ export class NoiseChunkGenerator {
         (x, y, z) => this.biomeName(this.getBiome(x, y, z)),
       )
       : null;
-    this.shipwreckGenerator = features && !isNether && structureAssets
+    this.shipwreckGenerator = features && hasOverworldStructures && structureAssets
       ? new ShipwreckStructureGenerator(
         mc, structureAssets.templates, data as unknown as StructureWorldgenJson,
         structureAssets.biomeTags, seed,
@@ -304,7 +306,7 @@ export class NoiseChunkGenerator {
         (x, y, z) => this.biomeName(this.getBiome(x, y, z)),
       )
       : null;
-    this.desertPyramidGenerator = features && !isNether && structureAssets
+    this.desertPyramidGenerator = features && hasOverworldStructures && structureAssets
       ? new DesertPyramidStructureGenerator(
         mc, data as unknown as StructureWorldgenJson, structureAssets.biomeTags, seed,
         settings.noise.min_y, settings.noise.min_y + settings.noise.height, settings.sea_level,
@@ -312,7 +314,7 @@ export class NoiseChunkGenerator {
         (x, y, z) => this.biomeName(this.getBiome(x, y, z)),
       )
       : null;
-    this.jungleTempleGenerator = features && !isNether && structureAssets
+    this.jungleTempleGenerator = features && hasOverworldStructures && structureAssets
       ? new JungleTempleStructureGenerator(
         mc, data as unknown as StructureWorldgenJson, structureAssets.biomeTags, seed,
         settings.noise.min_y, settings.noise.min_y + settings.noise.height, settings.sea_level,
@@ -320,7 +322,7 @@ export class NoiseChunkGenerator {
         (x, y, z) => this.biomeName(this.getBiome(x, y, z)),
       )
       : null;
-    this.oceanRuinGenerator = features && !isNether && structureAssets
+    this.oceanRuinGenerator = features && hasOverworldStructures && structureAssets
       ? new OceanRuinStructureGenerator(
         mc, structureAssets.templates, data as unknown as StructureWorldgenJson,
         structureAssets.biomeTags, seed,
@@ -329,7 +331,7 @@ export class NoiseChunkGenerator {
         (x, y, z) => this.biomeName(this.getBiome(x, y, z)),
       )
       : null;
-    this.iglooGenerator = features && !isNether && structureAssets
+    this.iglooGenerator = features && hasOverworldStructures && structureAssets
       ? new IglooStructureGenerator(
         mc, data as unknown as StructureWorldgenJson,
         structureAssets, seed,
@@ -410,10 +412,24 @@ export class NoiseChunkGenerator {
     );
     // The nether preset is not part of the data pack in vanilla; worldgen.json carries both
     // presets in biomeParametersByPreset. Older data falls back to the overworld list.
-    const biomeParameters = data.biomeParametersByPreset?.[presetKey] ?? data.biomeParameterPoints;
-    this.biomeSource = new MultiNoiseBiomeSource(
-      buildParameterList(biomeParameters.rowLayout, biomeParameters.points),
-    );
+    if (presetKey === 'end') {
+      // 26.2 removed the END multi-noise preset: TheEndBiomeSource is a dedicated
+      // deterministic source (TheEndBiomeSource.java:59-79). Without this the
+      // overworld parameter list is used and the End grows oak trees.
+      const ids = this.biomes.byName;
+      this.biomeSource = new EndBiomeSource({
+        theEnd: ids.get('minecraft:the_end') ?? 0,
+        highlands: ids.get('minecraft:end_highlands') ?? 0,
+        midlands: ids.get('minecraft:end_midlands') ?? 0,
+        barrens: ids.get('minecraft:end_barrens') ?? 0,
+        islands: ids.get('minecraft:small_end_islands') ?? 0,
+      });
+    } else {
+      const biomeParameters = data.biomeParametersByPreset?.[presetKey] ?? data.biomeParameterPoints;
+      this.biomeSource = new MultiNoiseBiomeSource(
+        buildParameterList(biomeParameters.rowLayout, biomeParameters.points),
+      );
+    }
 
     // createFluidPicker
     const lavaState = mc.stateOf('lava');
@@ -668,7 +684,9 @@ export class NoiseChunkGenerator {
   /** Biome id (0..65) at world coordinates. */
   getBiome(x: number, y: number, z: number): number {
     if (x === this.lastBiomeX && y === this.lastBiomeY && z === this.lastBiomeZ) return this.lastBiomeId;
-    const id = this.biomeSource.getNoiseBiomeAtTarget(this.sampler.sample(x >> 2, y >> 2, z >> 2));
+    const id = this.biomeSource instanceof EndBiomeSource
+      ? this.biomeSource.getNoiseBiome(x >> 2, y >> 2, z >> 2, this.sampler)
+      : this.biomeSource.getNoiseBiomeAtTarget(this.sampler.sample(x >> 2, y >> 2, z >> 2));
     this.lastBiomeX = x;
     this.lastBiomeY = y;
     this.lastBiomeZ = z;

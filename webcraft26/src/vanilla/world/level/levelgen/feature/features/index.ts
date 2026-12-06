@@ -18,6 +18,8 @@ import * as cactus from './cactus.js';
 import * as sugar_cane from './sugar_cane.js';
 import * as block_column from './block_column.js';
 import * as bamboo from './bamboo.js';
+import * as chorus_plant from './chorus_plant.js';
+import * as end_spike from './end_spike.js';
 import * as no_op from './no_op.js';
 import * as random_boolean_selector from './random_boolean_selector.js';
 import * as random_selector from './random_selector.js';
@@ -69,7 +71,7 @@ export const FEATURES: Record<string, FeaturePlaceFn> = {
   'minecraft:end_gateway': NOP,
   'minecraft:end_island': NOP,
   'minecraft:end_platform': NOP,
-  'minecraft:end_spike': NOP,
+  'minecraft:end_spike': end_spike.place,
   'minecraft:void_start_platform': NOP,
   'minecraft:fossil': NOP,
   'minecraft:monster_room': NOP,
@@ -93,7 +95,7 @@ export const FEATURES: Record<string, FeaturePlaceFn> = {
   'minecraft:huge_red_mushroom': NOP,
   'minecraft:fallen_tree': NOP,
   'minecraft:bonus_chest': NOP,
-  'minecraft:chorus_plant': NOP,
+  'minecraft:chorus_plant': chorus_plant.place,
 };
 
 export function dispatchFeature(

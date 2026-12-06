@@ -16,6 +16,8 @@ export interface CommandHost {
   summon(type: string, x: number, y: number, z: number): boolean;
   killMobs(): number;
   setDaylightCycle(on: boolean): void;
+  /** Debug dimension switch (overworld / nether / end); absent on hosts that do not support it. */
+  changeDimension?(id: string): void;
 }
 
 const TIME_NAMES: Record<string, number> = { day: 1000, noon: 6000, night: 13000, midnight: 18000 };
@@ -108,9 +110,16 @@ export function runChatCommand(line: string, host: CommandHost): string | null {
       }
       return '用法：/gamerule advance_time <true|false>';
     }
+    case 'dimension': {
+      if (!host.changeDimension) return '此环境不支持切换维度';
+      const id = bare(args[0] ?? '');
+      if (!['overworld', 'nether', 'end'].includes(id)) return '用法：/dimension <overworld|nether|end>';
+      host.changeDimension(id);
+      return `正在切换到 ${id}`;
+    }
     case 'help':
     case '?':
-      return '/time /weather /gamemode /tp /give /summon /kill /gamerule';
+      return '/time /weather /gamemode /tp /give /summon /kill /gamerule /dimension';
     default:
       return `未知指令：/${name}`;
   }

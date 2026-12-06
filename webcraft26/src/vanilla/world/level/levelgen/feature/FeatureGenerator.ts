@@ -31,7 +31,7 @@ export interface FeatureGeneratorDeps {
 interface StepFeature { name: string; index: number }
 
 /** The 5 feature decoration steps we run, in vanilla order. */
-export const ACTIVE_STEPS = [6, 7, 8, 9, 10] as const;
+export const ACTIVE_STEPS = [4, 6, 7, 8, 9, 10] as const;
 /**
  * Neighbour source chunks only contribute cross-border vegetation (trees / scattered plants),
  * all of which live in VEGETAL_DECORATION (step 9). Steps 6/7/8/10 are chunk-local in the
@@ -107,6 +107,7 @@ export class FeatureGenerator {
       biomeHas,
       (id) => (id >= 0 && id < this.temperature.length ? this.temperature[id] : 1),
       (id) => (id >= 0 && id < this.precipitation.length ? this.precipitation[id] !== 0 : false),
+      seed,
     );
   }
 
