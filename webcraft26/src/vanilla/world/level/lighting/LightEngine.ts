@@ -346,78 +346,168 @@ export class LightEngine {
 
   private applyBlockChanged(x: number, y: number, z: number, oldState: number, newState: number): void {
     const mc = this.source.mc;
-    const oldDamp = mc.dampOf(oldState);
-    const newDamp = mc.dampOf(newState);
-    const oldEmissive = mc.lightOf(oldState);
-    const newEmissive = mc.lightOf(newState);
-
-    // ---- block light. Order matters (vanilla drains decrease before increase): the
-    // neighbour pull must record POST-decrease levels, otherwise stale pre-clear values
-    // in the increase queue re-light the field they just cleaned.
-    if (oldEmissive > 0) {
-      this.setBlockLight(x, y, z, 0);
-      this.blockDecrease.push(x, y, z, oldEmissive);
-    }
-    this.processBlockDecrease();
-    if (newEmissive > 0) {
-      this.setBlockLight(x, y, z, newEmissive);
-      this.blockIncrease.push(x, y, z, newEmissive);
-      this.processBlockIncrease();
-    } else {
-      // Vanilla LightEngine.checkBlock re-derives the cell from its neighbours on EVERY
-      // state change: clear whatever the cell stored (its source may be gone or the block
-      // now occludes) and pull the neighbours' current levels into the increase queue.
-      // The previous code only handled the damp-INCREASE case, so digging a hole next to
-      // a torch let the cell stay black (no inflow) and extinguishing a torch could leave
-      // stale light behind — "the torch went out but the lighting did not move".
-      const current = this.getBlockLight(x, y, z);
-      if (current > 0) {
-        this.setBlockLight(x, y, z, 0);
-        this.blockDecrease.push(x, y, z, current);
-        this.processBlockDecrease();
-      }
-      for (const [dx, dy, dz] of DIR_OFFSETS) {
-        const nx = x + dx, ny = y + dy, nz = z + dz;
-        if (ny < this.source.minY || ny >= this.source.minY + this.source.height) continue;
-        const nl = this.getBlockLight(nx, ny, nz);
-        if (nl > 1) this.blockIncrease.push(nx, ny, nz, nl);
-      }
-      this.processBlockIncrease();
-    }
-
-    // ---- sky light
-    if (oldDamp !== newDamp || mc.propagatesSky(oldState) !== mc.propagatesSky(newState)) {
-      const prev = this.getSkyLight(x, y, z);
-      this.setSkyLight(x, y, z, 0);
-      if (prev > 0) {
-        this.skyDecrease.push(x, y, z, prev);
-        this.processSkyDecrease();
-      }
-      // Re-seed from the column above. This cell must be written too: pushing it into the
-      // increase queue only spreads light to its neighbours, so a newly dug 1-deep hole (whose
-      // only open neighbour is above) stayed at sky light 0 and rendered pitch black.
-      const fromAbove = this.recomputeColumnSky(x, z, y);
-      const top = mc.propagatesSky(newState)
-        ? fromAbove
-        : Math.max(0, fromAbove - Math.max(1, newDamp));
-      this.setSkyLight(x, y, z, top);
-      if (top > 0) this.skyIncrease.push(x, y, z, top);
-      this.processSkyIncrease();
+    // Horizon crates/horizon-client-render/src/light.rs relight_region:1347-1378 - the block layer
+    // first, then the sky layer seeded with the cells whose source status changed.
+    this.relightLayer(false, [[x, y, z]]);
+    if (mc.dampOf(oldState) !== mc.dampOf(newState)
+      || mc.propagatesSky(oldState) !== mc.propagatesSky(newState)) {
+      this.relightLayer(true, this.skySeeds(x, y, z));
     }
   }
 
-  /** Re-applies the top-down sky pass for one column below y, returns the light arriving at y. */
-  private recomputeColumnSky(x: number, z: number, y: number): number {
+  /**
+   * Horizon light.rs relight_layer:1407-1504 (vanilla checkBlock + runLightUpdates): clear the
+   * seeds, drain the decrease queue (a cell that lost its light clears what it fed), re-seed the
+   * cleared cells from their sources, then propagate back in from the brighter boundary.
+   */
+  private relightLayer(sky: boolean, seeds: readonly [number, number, number][]): void {
+    const mc = this.source.mc;
+    const minY = this.source.minY;
+    const maxY = this.source.minY + this.source.height;
+    const decrease = sky ? this.skyDecrease : this.blockDecrease;
+    const increase = sky ? this.skyIncrease : this.blockIncrease;
+    const read = (x: number, y: number, z: number): number =>
+      (sky ? this.storedSky(x, y, z) : this.getBlockLight(x, y, z));
+    const write = (x: number, y: number, z: number, level: number): void => {
+      if (sky) this.setSkyLight(x, y, z, level);
+      else this.setBlockLight(x, y, z, level);
+    };
+    const emissionAt = (x: number, y: number, z: number): number => {
+      const chunk = this.chunkAt(x, z);
+      return chunk ? mc.lightOf(chunk.getBlockState(x & 15, y, z & 15)) : 0;
+    };
+    const cleared: [number, number, number][] = [];
+
+    for (const [x, y, z] of seeds) {
+      const old = read(x, y, z);
+      if (!sky && old > 0) {
+        // BlockLightEngine.checkNode: a block emitting at least the light already there keeps it
+        // and pulls its neighbours' light in (flowing lava next to lava).
+        const emission = emissionAt(x, y, z);
+        if (emission >= old) {
+          if (emission > old) write(x, y, z, emission);
+          decrease.push(x, y, z, 0);
+          increase.push(x, y, z, emission);
+          continue;
+        }
+      }
+      if (old > 0) write(x, y, z, 0);
+      cleared.push([x, y, z]);
+      decrease.push(x, y, z, old);
+    }
+
+    const e = this.scratch;
+    while (decrease.pop(e)) {
+      const [x, y, z, from] = e;
+      for (const [dx, dy, dz] of DIR_OFFSETS) {
+        const nx = x + dx;
+        const ny = y + dy;
+        const nz = z + dz;
+        if (ny < minY || ny >= maxY) continue;
+        if (!this.chunkAt(nx, nz)) continue;
+        const l = read(nx, ny, nz);
+        if (l === 0) continue;
+        // Sky light runs straight down without loss, so a 15 below a cleared 15 may have come
+        // from it too.
+        if (l < from || (sky && dy === -1 && l === MAX_LEVEL && from === MAX_LEVEL)) {
+          write(nx, ny, nz, 0);
+          cleared.push([nx, ny, nz]);
+          decrease.push(nx, ny, nz, l);
+        } else {
+          increase.push(nx, ny, nz, l);
+        }
+      }
+    }
+
+    // Sources inside the cleared area light up again.
+    let lastX = Number.NaN;
+    let lastZ = Number.NaN;
+    let lastLowest = 0;
+    for (const [x, y, z] of cleared) {
+      let seed: number;
+      if (sky) {
+        if (x !== lastX || z !== lastZ) {
+          lastLowest = this.lowestSkySource(x, z);
+          lastX = x;
+          lastZ = z;
+        }
+        seed = y >= lastLowest ? MAX_LEVEL : 0;
+      } else {
+        seed = emissionAt(x, y, z);
+      }
+      if (seed > read(x, y, z)) {
+        write(x, y, z, seed);
+        increase.push(x, y, z, seed);
+      }
+    }
+
+    while (increase.pop(e)) {
+      const [x, y, z, queued] = e;
+      // Horizon reads the level when the entry is popped; take the newer of the two.
+      const level = Math.max(queued, read(x, y, z));
+      if (level <= 1) continue;
+      for (const [dx, dy, dz] of DIR_OFFSETS) {
+        const nx = x + dx;
+        const ny = y + dy;
+        const nz = z + dz;
+        if (ny < minY || ny >= maxY) continue;
+        const chunk = this.chunkAt(nx, nz);
+        if (!chunk) continue;
+        const next = Math.max(0, level - Math.max(1, mc.dampOf(chunk.getBlockState(nx & 15, ny, nz & 15))));
+        if (next > read(nx, ny, nz)) {
+          write(nx, ny, nz, next);
+          increase.push(nx, ny, nz, next);
+        }
+      }
+    }
+  }
+
+  /**
+   * Vanilla LayerLightSectionStorage.getStoredLevel: only sections that store light have a value.
+   * getSkyLight()'s 15 fallback is the render-side read for sections above the data; using it
+   * while propagating turned unloaded chunks and unlit sections into 15-level sources.
+   */
+  private storedSky(x: number, y: number, z: number): number {
     const chunk = this.chunkAt(x, z);
     if (!chunk) return 0;
+    const section = chunk.getSection(y >> 4);
+    if (!section || !section.hasSkyLight()) return 0;
+    return section.skyLight!.get(x & 15, y & 15, z & 15);
+  }
+
+  /**
+   * Horizon light.rs lowest_sky_source:1258-1286 (vanilla ChunkSkyLightSources.getLowestSourceY):
+   * the lowest y of the column that still sees the sky. Horizon walks the column with shape-based
+   * edge occlusion (LightTables::edge_occluded); this port uses the block flag `propagatesSky`,
+   * which is what lightChunk seeds the columns with.
+   */
+  private lowestSkySource(x: number, z: number): number {
+    const chunk = this.chunkAt(x, z);
+    if (!chunk) return Number.MAX_SAFE_INTEGER;
     const mc = this.source.mc;
-    let level = MAX_LEVEL;
-    for (let yy = Math.min(chunk.minY + chunk.height - 1, y + 1); yy > y; yy--) {
-      const state = chunk.getBlockState(x & 15, yy, z & 15);
-      if (!mc.propagatesSky(state)) level = Math.max(0, level - Math.max(1, mc.dampOf(state)));
-      if (level === 0) break;
+    let y = chunk.minY + chunk.height - 1;
+    while (y >= chunk.minY && mc.propagatesSky(chunk.getBlockState(x & 15, y, z & 15))) y--;
+    return y + 1;
+  }
+
+  /**
+   * Horizon light.rs relight_region:1352-1373 - the seeds of the sky layer: the changed cell, the
+   * cells at or above the column's new lowest source that are not sources yet, and the old sources
+   * below it.
+   */
+  private skySeeds(x: number, y: number, z: number): [number, number, number][] {
+    const seeds: [number, number, number][] = [[x, y, z]];
+    const chunk = this.chunkAt(x, z);
+    if (!chunk) return seeds;
+    const source = this.lowestSkySource(x, z);
+    const top = chunk.minY + chunk.height - 1;
+    for (let yy = source; yy <= top; yy++) {
+      if (this.storedSky(x, yy, z) !== MAX_LEVEL) seeds.push([x, yy, z]);
     }
-    return level;
+    for (let yy = source - 1; yy >= chunk.minY && this.storedSky(x, yy, z) === MAX_LEVEL; yy--) {
+      seeds.push([x, yy, z]);
+    }
+    return seeds;
   }
 
   // ---- propagation --------------------------------------------------------
@@ -435,15 +525,12 @@ export class LightEngine {
         const chunk = this.chunkAt(nx, nz);
         if (!chunk) continue;
         const state = chunk.getBlockState(nx & 15, ny, nz & 15);
-        const damp = Math.max(1, mc.dampOf(state));
-        // Skylight travels straight down an open column without losing a level (vanilla
-        // SkyLightSectionStorage); only horizontal/upward steps and non-transparent blocks
-        // attenuate it. Without this a 15-level shaft was dark two blocks down.
-        const target = dy === -1 && mc.propagatesSky(state)
-          ? level
-          : Math.max(0, level - damp);
+        // Horizon light.rs relight_layer:1497 / vanilla LightEngine.getOpacity: every step costs
+        // max(1, dampening). Open columns are 15 because their cells are sky sources (re-seeded by
+        // relightLayer), not because propagation skips the step.
+        const target = Math.max(0, level - Math.max(1, mc.dampOf(state)));
         if (target <= 0) continue;
-        if (this.getSkyLight(nx, ny, nz) < target) {
+        if (this.storedSky(nx, ny, nz) < target) {
           this.setSkyLight(nx, ny, nz, target);
           this.skyIncrease.push(nx, ny, nz, target);
         }
@@ -485,7 +572,7 @@ export class LightEngine {
         if (ny < this.source.minY || ny >= this.source.minY + this.source.height) continue;
         const chunk = this.chunkAt(nx, nz);
         if (!chunk) continue;
-        const current = this.getSkyLight(nx, ny, nz);
+        const current = this.storedSky(nx, ny, nz);
         if (current === 0) continue;
         if (current < level) {
           this.setSkyLight(nx, ny, nz, 0);
