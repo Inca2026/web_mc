@@ -102,7 +102,9 @@ vec3 complementSky(vec3 dir, float dither, bool doGlare, bool doGround) {
     vec3 glareColor = mix(vec3(0.38, 0.4, 0.5) * 0.3,
                           vec3(1.5, 0.7, 0.3) + vec3(0.0, 0.5, 0.5) * uNoonFactor,
                           uSunVisibility);
-    glare *= 1.0 - 0.8 * uRainFactor;
+    // sky.glsl:74-78 with the pack default #define SUN_MOON_DURING_RAIN (common.glsl:98):
+    // glare *= 1.0 - 0.6 * rainFactor (the 0.8 branch is for SUN_MOON_DURING_RAIN off).
+    glare *= 1.0 - 0.6 * uRainFactor;
     // RAIN_STYLE 1 default: glareDesaturateFactor = 0.5 * rainFactor.
     float glareLum = dot(glareColor, vec3(0.299, 0.587, 0.114));
     glareColor = mix(glareColor, vec3(glareLum), 0.5 * uRainFactor);
