@@ -51,6 +51,7 @@ export class PathNavigation {
   private readonly nbZ = new Int32Array(8);
   private readonly nbCost = new Float32Array(8);
 
+  private retryTicks = 0;
   private goalX = 0; private goalY = 0; private goalZ = 0;
 
   constructor(mob: PathMob, level: ClientLevel, nodeEvaluator: NodeEvaluator) {
@@ -65,6 +66,7 @@ export class PathNavigation {
     this.speedModifier = speed;
     this.targetX = x; this.targetY = y; this.targetZ = z;
     this.hasDirect = true;
+    this.retryTicks = 10; // same path refresh cadence as MeleeAttackGoal
     this.nodeEvaluator.prepare(this.level, this.mob);
     const start = this.nodeEvaluator.getStart();
     return this.findPath(start.x, start.y, start.z, Math.floor(x), Math.floor(y), Math.floor(z), 1);
@@ -83,6 +85,7 @@ export class PathNavigation {
 
   stop(): void {
     this.hasDirect = false;
+    this.retryTicks = 0;
     this.pathLen = 0;
     this.pathIndex = 0;
     this.speedModifier = 1;
@@ -96,22 +99,49 @@ export class PathNavigation {
   hasActivePath(): boolean { return this.hasDirect && this.pathLen > 0; }
 
   canFloat(): boolean { return false; }
-  getMaxDistanceToWaypoint(): number { return 0.5; }
+  getMaxDistanceToWaypoint(): number {
+    const half = this.mob.getWidth() / 2;
+    return half > 0.375 ? half : 0.75 - half;
+  }
 
-  /**
-   * Vanilla PathNavigation.tick: advance along the path. Steering itself is
-   * performed by the active AI goal (which sets the MoveControl), so ticking
-   * here only consumes reached waypoints and allocates nothing.
-   */
+  /** PathNavigation.tick/followThePath and MoveControl.tick (26.2). Open ground
+   * keeps cheap direct steering; goals without a path get one when obstructed. */
   tick(): void {
-    if (!this.hasDirect || this.pathLen === 0) return;
-    while (this.pathIndex < this.pathLen - 1) {
-      const wx = this.pathX[this.pathIndex] + 0.5;
-      const wz = this.pathZ[this.pathIndex] + 0.5;
-      const dx = wx - this.mob.getX(), dz = wz - this.mob.getZ();
-      if (dx * dx + dz * dz < 0.64) this.pathIndex++;
-      else break;
+    const mob = this.mob, control = mob.getMoveControl();
+    if (!control.hasWanted()) { this.stop(); return; }
+    const x = control.getWantedX(), y = control.getWantedY(), z = control.getWantedZ();
+    const speed = control.getSpeedModifier();
+    if (this.hasDirect && (Math.floor(x) !== this.goalX || Math.floor(z) !== this.goalZ
+      || Math.floor(y) !== this.goalY)) this.stop();
+    if (this.retryTicks > 0) this.retryTicks--;
+    if (mob.onGround && mob.horizontalCollision && !this.retryTicks) this.moveTo(x, y, z, speed);
+    if (!this.hasDirect) return;
+    const mx = mob.getX(), my = mob.getY(), mz = mob.getZ();
+    const tolerance = this.getMaxDistanceToWaypoint();
+    while (this.pathIndex < this.pathLen) {
+      const i = this.pathIndex;
+      const wx = this.pathX[i] + 0.5, wy = this.pathY[i], wz = this.pathZ[i] + 0.5;
+      const dx = wx - mx, dz = wz - mz;
+      if (i === 0 || (Math.abs(dx) < tolerance && Math.abs(dz) < tolerance && Math.abs(my - wy) < 1)) {
+        this.pathIndex++;
+        continue;
+      }
+      if (wy > Math.floor(my + 0.01) && mob.onGround && dx * dx + dz * dz < Math.max(1, mob.getWidth())) {
+        // Recheck both columns: a pane/ceiling may have been placed after A* ran.
+        if (!this.nodeEvaluator.canStand(this.pathX[i], wy, this.pathZ[i])
+          || !this.nodeEvaluator.isPassable(Math.floor(mx), wy, Math.floor(mz))) {
+          this.stop(); control.reset(); return;
+        }
+        mob.setJumping(true);
+      }
+      control.setWantedPosition(wx, wy, wz, speed);
+      return;
     }
+    // A partial path ends at the closest reachable cell. Do not walk back into
+    // the same wall; periodically reconsider in case the obstruction is removed.
+    if (this.goalX === Math.floor(mx) && this.goalZ === Math.floor(mz)) { this.stop(); return; }
+    if (!this.retryTicks && mob.onGround) this.moveTo(x, y, z, speed);
+    control.reset();
   }
 
   getSpeedModifier(): number { return this.speedModifier; }

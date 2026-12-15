@@ -170,9 +170,11 @@ export class Mob extends LivingEntity {
     }
     // reset the movement intent each tick; the active movement goal refills it
     this.moveControl.reset();
-    this.navigation.tick();
     this.targetSelector.tick();
     this.goalSelector.tick();
+    // Goals supply destinations. Resolve the ground waypoint AFTER the goal has
+    // written its intent; otherwise the goal overwrites the detour every tick.
+    if (!this.noGravity && !this.inWater) this.navigation.tick();
   }
 
   /** Hook for species-specific tame effects (wolf stops targeting the player). */

@@ -215,28 +215,8 @@ export class LivingEntity extends Entity implements Targetable {
         // goals pass a multiplier of the movement_speed attribute
         this.targetSpeed = mc.getSpeedModifier() * this.speed;
         this.yaw = this.yawTowards(mc.getWantedX(), mc.getWantedZ());
-        // Vanilla ground mobs hop one-block steps via JumpControl when the next
-        // PATH NODE sits above the feet — the jump fires while still walking, so
-        // the hop carries full forward momentum. The goals steer straight at
-        // their wanted position (the A* path only answers "reachable"), so probe
-        // the ground ahead instead: a solid block at foot level whose top is
-        // open means a climbable step. A wall collision while steering is the
-        // fallback trigger (speed was already lost, but it still unsticks).
-        if (this.onGround && this.targetSpeed > 0) {
-          // probe 0.8 blocks ahead: one tick before the box would touch the
-          // step, so the hop carries the full walking momentum across it
-          const probeX = Math.floor(this.x + this.moveX * 0.8);
-          const probeZ = Math.floor(this.z + this.moveZ * 0.8);
-          const feetY = Math.floor(this.y + 0.01);
-          const low = this.level.getBlockState(probeX, feetY, probeZ);
-          const high = this.level.getBlockState(probeX, feetY + 1, probeZ);
-          if (low !== 0 && this.level.mc.collision(low).length > 0
-            && (high === 0 || this.level.mc.collision(high).length === 0)) {
-            this.jumping = true;
-          } else if (this.horizontalCollision) {
-            this.jumping = true;
-          }
-        }
+        // Ground navigation requests a jump only for a validated upward waypoint.
+        // A horizontal collision alone says nothing about landing space or headroom.
       } else {
         this.moveX = 0; this.moveZ = 0; this.targetSpeed = 0;
       }
