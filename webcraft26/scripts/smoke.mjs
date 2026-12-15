@@ -496,6 +496,19 @@ const SCENES = [
       } catch (e) {
         lockNote = `pointerLock=error(${e.message})`;
       }
+      // Releasing pointer lock opens PauseScreen (Game.pointerlockchange). Finish
+      // that transition here, before the deterministic camera and block scenes.
+      await ctx.ev(async () => {
+        if (document.pointerLockElement) {
+          await new Promise(resolve => {
+            document.addEventListener('pointerlockchange', () => resolve(), { once: true });
+            document.exitPointerLock();
+          });
+        }
+        const m = window.__mc;
+        if (m.screens.current?.constructor.name === 'PauseScreen') m.screens.close();
+        if (m.screens.current || !m.worldActive) throw new Error('World paused after pointer-lock test');
+      });
       const shots = [];
       const yaws = [];
       for (let i = 0; i < 8; i++) {
@@ -706,6 +719,9 @@ const SCENES = [
       let s = await ctx.probe();
       if (!s.screenClass) return { fail: true, notes: [`按 E 后没有界面 (screenClass=null)`] };
       const opened = s.screenClass;
+      if (!['InventoryScreen', 'CreativeModeInventoryScreen'].includes(opened)) {
+        return { fail: true, notes: [`Expected inventory, got ${opened}`] };
+      }
       await ctx.shot(`09-inventory-open.png`);
       await ctx.page.keyboard.press('Escape');
       await ctx.sleep(400);
