@@ -11,6 +11,8 @@
 //   - torch light uses the two-term power curve on the block light level
 //   - shadows use a distorted, texel-snapped map with rotated Poisson taps
 
+import { CLOUD_FIELD, CLOUD_TRACE } from '../environment/ReimaginedClouds.js';
+import { VOLUME_SHADOWS } from './VolumeShadows.js';
 import { COMPLEMENT_SKY_GLSL } from '../environment/ComplementSky.js';
 
 /** Full-screen triangle. Cheaper than a quad and avoids the diagonal seam. */
@@ -45,15 +47,19 @@ in vec2 vUV;
 
 uniform sampler2D uColor;
 uniform sampler2D uBloom;
-uniform sampler2D uDepth;       // scene depth (depth-difference SSAO)
+uniform highp sampler2D uDepth;       // pre-hand world
+uniform highp sampler2D uHandDepth;   // cleared to 1 outside the hand; same as uDepth when skipped
 uniform sampler2D uVolumetric;  // half-res light shafts (VOLUMETRIC_FRAG)
-uniform sampler2D uClouds;      // half-res volumetric clouds (CLOUD_FRAG, alpha = coverage)
+uniform sampler2D uClouds;      // premultiplied display RGB + cloud coverage
 uniform vec2 uResolution;
 
 uniform float uExposure;       // TM_EXPOSURE
 uniform float uBloomStrength;  // BLOOM_STRENGTH
 uniform float uVolumetricStrength; // 0 disables the light-shaft add
 uniform float uCloudStrength;      // 0 disables the cloud composite
+uniform mat4 uCloudInvViewProj;
+uniform float uEyeY;
+uniform float uDeckY;
 uniform float uTime;
 uniform int uDebug;
 // Depth-based SSAO: linearised depth difference against 8 screen-space neighbours.
@@ -160,6 +166,7 @@ float ssaoTerm(vec2 uv, vec2 texel) {
   float d0 = texture(uDepth, uv).r;
   if (d0 >= 0.999999) return 1.0; // sky: no occlusion
   float z0 = linearDepth(d0);
+  if (uAoStrength <= 0.0) return 1.0;
   float occ = 0.0;
   const float TAU = 6.2831853;
   for (int i = 0; i < 8; i++) {
@@ -184,7 +191,26 @@ float ssaoTerm(vec2 uv, vec2 texel) {
 }
 
 void main() {
-  vec3 color = srgbToLinear(texture(uColor, vUV).rgb);
+  // deferred1.glsl:404 precedes composite1.glsl:318. Cloud colours, like the sky,
+  // are display RGB. Mixing them directly into linear light made night clouds glow.
+  // HandRenderer clears depth but not colour. Reject shafts at scene resolution,
+  // after upsampling, so a half-res sky neighbour cannot bleed through a held item.
+  float handDepth = texture(uHandDepth, vUV).r;
+  float sceneDepth = texture(uDepth, vUV).r;
+  bool hand = handDepth < 1.0 && handDepth != sceneDepth;
+  vec3 shafts = hand ? vec3(0.0) : texture(uVolumetric, vUV).rgb;
+  vec4 deck = !hand && uCloudStrength > 0.0 ? texture(uClouds, vUV) : vec4(0.0);
+  // At a silhouette the reduced cloud buffer can interpolate sky onto an adjacent
+  // foreground pixel. Reject only segments entirely above/below the cloud slab;
+  // mountains behind the clouds must still be covered (ReimaginedClouds.halfDeck).
+  if (deck.a > 0.0 && sceneDepth < 1.0) {
+    vec4 end = uCloudInvViewProj * vec4(vUV * 2.0 - 1.0, sceneDepth * 2.0 - 1.0, 1.0);
+    float y = end.y / end.w;
+    if (max(y, uEyeY) < uDeckY - 4.2 || min(y, uEyeY) > uDeckY + 4.2) deck = vec4(0.0);
+  }
+  float strength = clamp(uCloudStrength, 0.0, 1.0);
+  vec3 scene = texture(uColor, vUV).rgb;
+  vec3 color = srgbToLinear(scene * (1.0 - deck.a * strength) + deck.rgb * strength);
   vec3 bloom = texture(uBloom, vUV).rgb;   // prefilter already stores linear values
   float ao = ssaoTerm(vUV, 1.0 / uResolution);
   color *= ao;
@@ -193,21 +219,16 @@ void main() {
   if (uDebug == 2) { fragColor = vec4(bloom, 1.0); return; }
   if (uDebug == 4) { fragColor = vec4(vec3(ao), 1.0); return; }
   // Light-shaft mask for the volumetric probe: x8 so the (subtle) shafts are measurable.
-  if (uDebug == 5) { fragColor = vec4(clamp(texture(uVolumetric, vUV).rgb * 8.0, 0.0, 1.0), 1.0); return; }
+  if (uDebug == 5) { fragColor = vec4(clamp(shafts * 8.0, 0.0, 1.0), 1.0); return; }
   // Cloud coverage mask (alpha) for the volumetric-cloud probe.
-  if (uDebug == 6) { fragColor = vec4(vec3(texture(uClouds, vUV).a), 1.0); return; }
+  if (uDebug == 6) { fragColor = vec4(vec3(deck.a), 1.0); return; }
 
   // composite5.glsl:142 - mix, never add.
   color = mix(color, bloom, uBloomStrength);
 
-  // Volumetric clouds are alpha-composited (deferred1.glsl:404 mixes them into the sky
-  // background before the tonemap). Terrain occlusion is handled inside CLOUD_FRAG.
-  vec4 clouds = texture(uClouds, vUV);
-  color = mix(color, clouds.rgb, clamp(clouds.a * uCloudStrength, 0.0, 1.0));
-
   // composite1.glsl:325 - light shafts are ADDED after the display->linear decode (the pack
   // adds them after pow(color, 2.2)), so they interact with the tonemap like sun light.
-  color += texture(uVolumetric, vUV).rgb * uVolumetricStrength;
+  color += shafts * uVolumetricStrength;
 
   color = tonemapComplementary(color);
   color = bslSaturation(color);
@@ -291,14 +312,12 @@ void main() {
   const float w4 = 0.0162162162;
 
   vec3 c = texture(uColor, vUV).rgb * w0;
-  c += texture(uColor, vUV + uDirection * 1.0).rgb * w1;
-  c += texture(uColor, vUV - uDirection * 1.0).rgb * w1;
-  c += texture(uColor, vUV + uDirection * 2.0).rgb * w2;
-  c += texture(uColor, vUV - uDirection * 2.0).rgb * w2;
-  c += texture(uColor, vUV + uDirection * 3.0).rgb * w3;
-  c += texture(uColor, vUV - uDirection * 3.0).rgb * w3;
-  c += texture(uColor, vUV + uDirection * 4.0).rgb * w4;
-  c += texture(uColor, vUV - uDirection * 4.0).rgb * w4;
+  // createMipTexture uses LINEAR: each weighted adjacent pair is one lookup
+  // at its barycentre, preserving all nine original coefficients.
+  vec2 a = uDirection * (1.0 + w2 / (w1 + w2));
+  vec2 b = uDirection * (3.0 + w4 / (w3 + w4));
+  c += (texture(uColor, vUV + a).rgb + texture(uColor, vUV - a).rgb) * (w1 + w2);
+  c += (texture(uColor, vUV + b).rgb + texture(uColor, vUV - b).rgb) * (w3 + w4);
 
   fragColor = vec4(c, 1.0);
 }`;
@@ -479,14 +498,13 @@ uniform mat4 uInvViewProj;
 uniform mat4 uLightViewProj0;
 uniform mat4 uLightViewProj1;
 uniform vec3 uCameraPos;
-uniform vec3 uLightDir;          // direction TO the sun (same convention as the pack's sunVec)
+uniform vec3 uLightDir;          // active lightVec (sun by day, moon by night)
+uniform float uSunHeight;       // signed sunVec.y, independent of active light
+uniform float uBrightness;
 uniform vec2 uResolution;        // half-res target size
 uniform float uFar;
 uniform float uRain;
 uniform float uEyeBrightness;    // sky light at the camera / 15 (pack: eyeBrightnessM)
-uniform float uStrength;
-uniform float uTexel0;
-uniform float uTexel1;
 
 out vec4 fragColor;
 
@@ -501,33 +519,7 @@ float hash12(vec2 p) {
   return fract((p3.x + p3.y) * p3.z);
 }
 
-// 2x2 PCF visibility: 1 = lit, 0 = shadowed.
-float shadowTap(sampler2D map, vec2 uv, float z, float texel) {
-  float sum = 0.0;
-  for (int y = 0; y < 2; y++) {
-    for (int x = 0; x < 2; x++) {
-      vec2 o = (vec2(float(x), float(y)) - 0.5) * texel;
-      float stored = texture(map, uv + o).r;
-      sum += (z - 0.0008 <= stored) ? 1.0 : 0.0;
-    }
-  }
-  return sum * 0.25;
-}
-
-// pack GetShadowPos/GetShadow: near cascade first, then far, else "no occluder".
-float visibility(vec3 worldPos) {
-  vec4 p0 = uLightViewProj0 * vec4(worldPos, 1.0);
-  vec3 s0 = p0.xyz / p0.w * 0.5 + 0.5;
-  if (s0.x > 0.0 && s0.x < 1.0 && s0.y > 0.0 && s0.y < 1.0 && s0.z < 1.0) {
-    return shadowTap(uShadow0, s0.xy, s0.z, uTexel0);
-  }
-  vec4 p1 = uLightViewProj1 * vec4(worldPos, 1.0);
-  vec3 s1 = p1.xyz / p1.w * 0.5 + 0.5;
-  if (s1.x > 0.0 && s1.x < 1.0 && s1.y > 0.0 && s1.y < 1.0 && s1.z < 1.0) {
-    return shadowTap(uShadow1, s1.xy, s1.z, uTexel1);
-  }
-  return 1.0;
-}
+${VOLUME_SHADOWS}
 
 void main() {
 // ============================== Step 1: factors ============================== //
@@ -541,15 +533,15 @@ void main() {
   vec3 rayDir = delta / max(sceneDist, 1e-4);
   float lViewPos1 = sky ? uFar : sceneDist;
 
-  float sunVisibility = clamp(uLightDir.y + 0.0625, 0.0, 0.125) / 0.125;
+  float sunVisibility = clamp(uSunHeight + 0.0625, 0.0, 0.125) / 0.125;
   float sunVisibility2 = sunVisibility * sunVisibility;
-  float noonFactor = sqrt(max(uLightDir.y, 0.0));
-  float nightFactor = sqrt(max(-uLightDir.y, 0.0));
+  float noonFactor = sqrt(max(uSunHeight, 0.0));
+  float nightFactor = sqrt(max(-uSunHeight, 0.0));
   float invNoonFactor = 1.0 - noonFactor;
   float invNoonFactor2 = invNoonFactor * invNoonFactor;
   float rainFactor = clamp(uRain, 0.0, 1.0);
   float rainFactor2 = rainFactor * rainFactor;
-  const float vsBrightness = 0.5;
+  float vsBrightness = clamp(uBrightness, 0.0, 1.0);
 
   // lightAndAmbientColors.glsl (COMPOSITE1 / light-shaft colours).
   vec3 noonClearLightColor = vec3(0.4, 0.75, 1.3);
@@ -590,76 +582,43 @@ void main() {
   VdotUM = smoothstep1(VdotUM);
   float vdotExponent = max(min(lViewPos1 / uFar, 1.0) * (3.0 - 2.0 * vlSceneIntensity), 1e-4);
   VdotUM = pow(VdotUM, vdotExponent);
-  float vlTime = clamp((abs(uLightDir.y) - 0.05) / 0.15, 0.0, 1.0);
+  float vlTime = clamp((abs(uSunHeight) - 0.05) / 0.15, 0.0, 1.0);
   vlMult *= mix(VdotUM * VdotLM, 1.0, 0.4 * rainyNight) * vlTime;
   vlMult *= mix(invNoonFactor2 * 0.875 + 0.125, 1.0, max(vlSceneIntensity, rainFactor2));
   vlMult *= 1.4 - 0.4 * rainFactor;
 
-  vlMult *= uStrength;
-
-// ============================== Step 2/3: trace ============================== //
+  // volumetricLight.glsl:112-132,178-179,265-266. Use the draw range, not the
+  // projection's distant safety plane. Integrate the last partial segment too.
   float maxDistance = max(uFar * 0.98, 128.0);
-  float qualityThreshold = min(uFar, 132.0) * 0.98;
-  float activeThreshold = min(qualityThreshold, maxDistance);
-  float rayEnd = sky ? maxDistance : min(sceneDist, maxDistance);
+  float split = min(maxDistance, mix(min(uFar, 132.0) * 0.98, 100.0, vlSceneIntensity));
+  float rayEnd = min(lViewPos1, maxDistance);
+  float nearEnd = min(rayEnd, split);
   float dither = hash12(floor(vUV * uResolution));
-
-  const int nearSamples = 10;
-  const int farSamples = 1;
-  vec3 accum = vec3(0.0);
+  float last = 0.0;
+  float prevWeight = 0.0;
   float accumWeight = 0.0;
-  float lastDistance = 0.0;
-
-  for (int i = 0; i <= nearSamples + farSamples; i++) {
-    float nextDistance;
-    float density;
-    if (i <= nearSamples) {
-      float t = (float(i) + dither) / float(nearSamples);
-      nextDistance = pow(t, 2.0) * activeThreshold;
-      if (nextDistance >= rayEnd) break;
-      density = visibility(uCameraPos + rayDir * nextDistance);
-    } else {
-      float t = (float(i - nearSamples) + dither) / float(farSamples);
-      nextDistance = mix(activeThreshold, maxDistance, pow(t, 2.5));
-      if (nextDistance >= rayEnd) nextDistance = rayEnd;
-      density = uEyeBrightness;
-    }
-
-    // The fog curve makes the slice weights independent of the sample distribution.
-    float currentWeight = smoothstep1(pow(clamp(lastDistance / maxDistance, 0.0, 1.0), 0.9));
-    float nextWeight = smoothstep1(pow(clamp(nextDistance / maxDistance, 0.0, 1.0), 0.9));
-    float sliceWeight = nextWeight - currentWeight;
-    accum += density * sliceWeight * vlColor;
-    accumWeight += sliceWeight;
-    lastDistance = nextDistance;
+  float energy = 0.0;
+  // Short rays stop at the scene, so they intersect only the first few quadratic
+  // intervals. Scale the count, not the integral (volumetricLight.glsl:178-179).
+  int nearSamples = max(1, int(ceil(10.0 * sqrt(nearEnd / split))));
+  for (int i = 1; i <= nearSamples; ++i) {
+    float t = float(i) / float(nearSamples);
+    float next = nearEnd * t * t;
+    float weight = smoothstep1(pow(next / maxDistance, 0.9));
+    vec3 samplePos = uCameraPos + rayDir * mix(last, next, dither);
+    energy += visibility(samplePos) * (weight - prevWeight);
+    last = next;
+    prevWeight = weight;
   }
-
-// ============================== Step 5: output ============================== //
+  accumWeight = smoothstep1(pow(rayEnd / maxDistance, 0.9));
+  energy += uEyeBrightness * max(0.0, accumWeight - prevWeight);
+  vec3 accum = vlColor * energy;
+  // Strength belongs to the composite only, not the transport integral.
   fragColor = vec4(max(accum * vlMult, vec3(0.0)), accumWeight);
 }`;
 
-/**
- * Volumetric clouds, ported from the pack's lib/atmospherics/clouds/reimaginedClouds.glsl
- * (CLOUD_STYLE 1, CLOUD_QUALITY 2) and mainClouds.glsl:
- *   - one slab, altitude CLOUD_ALT1 = 192 blocks +/- cloudStretch 4.2, cloudTallness 8.4
- *   - density is sampled from the cloud coverage field through GetRoundedCloudCoord
- *     (cloudNarrowness 0.07, cloudRoundness 0.125) with the isosurface threshold
- *     `noise > pow(|alt - y| / stretch, 8) * 0.5 + 0.25`
- *   - CLOUD_QUALITY 2 shading: two extra 2D samples along the sun direction, `light` starts
- *     at 2.0; cloud shading = (VdotSM1 * shadowTime * 0.25 + 0.5 * shading + 0.08) * light
- *   - colour = cloudAmbientColor * 0.95 * (1 - 0.35 * shading)
- *            + cloudLightColor * 0.9 * (0.1 + shading), mixed with the sky gradient by the
- *     horizontal distance fade, alpha = sqrt(clamp(distanceRatio, 0, 0.75) * 1.33333)
- *   - sun shadow darkens samples inside the cascade (lightMult 0.25)
- *
- * Engine differences: the slab march is capped at 64 samples at half resolution (stride /6,
- * slightly denser than the pack's CLOUD_QUALITY 2 /8), and the
- * scene depth copy terminates the ray so terrain occludes the clouds. Two depth copies are
- * combined with min(): the pre-hand copy (terrain/entities/water) and the post-hand copy
- * (hand + cleared depth elsewhere, hud projection) — the hand pass clears the shared depth
- * buffer like vanilla GameRenderer.renderLevel, so neither copy alone is complete. The pack's
- * gaux4 cloud-water texture is replaced by the generated field in TextureManager.cloudNoise.
- */
+// Terrain and hand depths are complementary: Game clears the world depth before
+// drawing the arm. An empty sky ray may extend beyond the terrain clip distance.
 export const CLOUD_FRAG = `#version 300 es
 precision highp float;
 precision highp sampler2D;
@@ -668,7 +627,6 @@ in vec2 vUV;
 
 uniform sampler2D uDepth;
 uniform sampler2D uDepthPre;
-uniform sampler2D uCloudNoise;
 uniform sampler2D uShadow0;
 uniform sampler2D uShadow1;
 uniform mat4 uInvViewProj;
@@ -676,187 +634,27 @@ uniform mat4 uLightViewProj0;
 uniform mat4 uLightViewProj1;
 uniform vec3 uCameraPos;
 uniform vec2 uResolution;
-uniform float uFar;
-uniform float uTexel0;
-uniform float uTexel1;
-uniform float uCloudAltitude;
-uniform float uCloudWind;
-uniform vec3 uCloudAmbientColor;
-uniform vec3 uCloudLightColor;
+uniform vec3 uLightDir;
 
 out vec4 fragColor;
 
 ${COMPLEMENT_SKY_GLSL}
-
-const float CLOUD_STRETCH = 4.2;
-const float CLOUD_TALLNESS = 8.4;
-const float CLOUD_DISTANCE = 4000.0;
-const float CLOUD_ROUNDNESS = 0.125;
-const float CLOUD_NARROWNESS = 0.07;
-
-float cloudHash(vec2 p) {
-  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y) * p3.z);
-}
-
-// cloudCoord.glsl GetRoundedCloudCoord: snaps the scaled world position to the coverage grid
-// and rounds the cell corners (the cloud silhouette).
-vec2 roundedCloudCoord(vec2 pos, float roundness) {
-  vec2 coord = pos.yx + 0.5;
-  vec2 signCoord = sign(coord);
-  coord = abs(coord) + 1.0;
-  vec2 i = floor(coord);
-  vec2 f = coord - i;
-  f = smoothstep(vec2(0.5 - roundness), vec2(0.5 + roundness), f);
-  coord = i + f;
-  return (coord - 0.5) * signCoord / 256.0;
-}
-
-vec3 modifyTracePos(vec3 p) {
-  // 1 block/s wind, matching CLOUD_SPEED_MULT 100 (syncedTime).
-  p.z -= uCloudWind;
-  p.x += uCloudAltitude * 64.0;
-  p.xz *= CLOUD_NARROWNESS;
-  return p;
-}
-
-float cloudDensity(vec2 coord) {
-  return texture(uCloudNoise, roundedCloudCoord(coord, CLOUD_ROUNDNESS)).b;
-}
-
-// Signed margin against the isosurface threshold: > 0 = inside the cloud. Returning the
-// margin (instead of a bool) lets the march feather the alpha of samples that just crossed
-// the surface, which removes the jagged dithered silhouette at half resolution.
-float sampleCloudNoise(vec3 tracePos, out vec3 tracePosM) {
-  tracePosM = modifyTracePos(tracePos);
-  vec2 coord = roundedCloudCoord(tracePosM.xz, CLOUD_ROUNDNESS);
-  float noise = texture(uCloudNoise, coord).b;
-  float threshold = clamp(abs(uCloudAltitude - tracePos.y) / CLOUD_STRETCH, 0.001, 0.999);
-  threshold = threshold * threshold;
-  threshold = threshold * threshold;
-  threshold = threshold * threshold;
-  return noise - (threshold * 0.5 + 0.25);
-}
-
-float shadowTap(sampler2D map, vec2 uv, float z, float texel) {
-  float sum = 0.0;
-  for (int y = 0; y < 2; y++) {
-    for (int x = 0; x < 2; x++) {
-      vec2 o = (vec2(float(x), float(y)) - 0.5) * texel;
-      float stored = texture(map, uv + o).r;
-      sum += (z - 0.0008 <= stored) ? 1.0 : 0.0;
-    }
-  }
-  return sum * 0.25;
-}
-
-/** 1 = cloud lit by the sun, 0.25 = inside a terrain shadow (pack GetShadowOnCloud). */
-float cloudSunVisibility(vec3 worldPos) {
-  vec4 p0 = uLightViewProj0 * vec4(worldPos, 1.0);
-  vec3 s0 = p0.xyz / p0.w * 0.5 + 0.5;
-  if (s0.x > 0.0 && s0.x < 1.0 && s0.y > 0.0 && s0.y < 1.0 && s0.z < 1.0) {
-    return mix(0.25, 1.0, shadowTap(uShadow0, s0.xy, s0.z, uTexel0));
-  }
-  vec4 p1 = uLightViewProj1 * vec4(worldPos, 1.0);
-  vec3 s1 = p1.xyz / p1.w * 0.5 + 0.5;
-  if (s1.x > 0.0 && s1.x < 1.0 && s1.y > 0.0 && s1.y < 1.0 && s1.z < 1.0) {
-    return mix(0.25, 1.0, shadowTap(uShadow1, s1.xy, s1.z, uTexel1));
-  }
-  return 1.0;
-}
+${VOLUME_SHADOWS}
+${CLOUD_FIELD}
+float deckVisibility(vec3 p) { return mix(0.25, 1.0, visibility(p)); }
+${CLOUD_TRACE}
 
 void main() {
-  // min() of the post-hand copy (hand + cleared depth = 1.0 elsewhere) and the pre-hand
-  // copy (terrain/entities/water): hand pixels pick the hand, every other pixel picks the
-  // world. The hand depth lives in the hud projection, so reconstructing world distance
-  // from it is bogus — but always very close, which is exactly what the march needs.
   float depth = min(texture(uDepth, vUV).r, texture(uDepthPre, vUV).r);
-  bool sky = depth >= 0.999999;
-  vec4 clip = vec4(vUV * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
-  vec4 world = uInvViewProj * clip;
-  world /= world.w;
-  vec3 rel = world.xyz - uCameraPos;
-  float sceneDist = sky ? uFar : length(rel);
-  vec3 dir = rel / max(length(rel), 1e-4);
-
-  float dither = cloudHash(floor(vUV * uResolution));
-  float higherAlt = uCloudAltitude + CLOUD_STRETCH;
-  float lowerAlt = uCloudAltitude - CLOUD_STRETCH;
-
-  // Slab entry/exit along the view ray; a ray parallel to the plane is nudged so the
-  // division stays finite (the distance checks below handle the result).
-  float ny = dir.y;
-  if (abs(ny) < 1e-4) ny = ny < 0.0 ? -1e-4 : 1e-4;
-  float dLower = (lowerAlt - uCameraPos.y) / ny;
-  float dHigher = (higherAlt - uCameraPos.y) / ny;
-  float enter = max(min(dLower, dHigher), 0.0);
-  float exitT = max(dLower, dHigher);
-  if (exitT < 0.0) { fragColor = vec4(0.0); return; }
-  exitT = min(exitT, min(CLOUD_DISTANCE, sceneDist));
-  if (exitT <= enter) { fragColor = vec4(0.0); return; }
-
-  float span = exitT - enter;
-  int samples = clamp(int(span / 6.0), 8, 64);
-  float stepLength = span / float(samples);
-  vec3 traceAdd = dir * stepLength;
-  vec3 tracePos = uCameraPos + dir * enter + traceAdd * dither;
-  tracePos.y -= traceAdd.y;
-
-  float VdotS = dot(dir, uSunWorldDir);
-  float VdotSM1 = max(uSunVisibility > 0.5 ? VdotS : -VdotS, 0.0);
-  float gradientNoise = fract(52.9829189 * fract(0.06711056 * gl_FragCoord.x
-    + 0.00583715 * gl_FragCoord.y));
-
-  for (int i = 0; i < 64; i++) {
-    if (i >= samples) break;
-    tracePos += traceAdd;
-    vec3 traceRel = tracePos - uCameraPos;
-    float lTrace = length(traceRel);
-    float lTraceXZ = length(traceRel.xz);
-    if (lTrace > sceneDist) break;
-    if (lTraceXZ > CLOUD_DISTANCE) break;
-
-    vec3 tracePosM;
-    float density = sampleCloudNoise(tracePos, tracePosM);
-    if (density <= 0.0) continue;
-
-    float lightMult = cloudSunVisibility(tracePos);
-    float shading = 1.0 - (higherAlt - tracePos.y) / CLOUD_TALLNESS;
-    shading = pow(max(shading, 0.0), 0.8);
-
-    // CLOUD_QUALITY 2: march the coverage field a little way toward the sun.
-    float shadingM = 1.0 - shading;
-    vec3 lightPos = tracePosM;
-    vec3 lightStep = uSunWorldDir * 0.08 * uShadowTime;
-    float light = 2.0;
-    lightPos += (1.0 + gradientNoise) * lightStep;
-    light -= cloudDensity(lightPos.xz) * shadingM;
-    lightPos += gradientNoise * lightStep;
-    light -= cloudDensity(lightPos.xz) * shadingM;
-
-    float lit = VdotSM1 * uShadowTime * 0.25 + 0.5 * shading + 0.08;
-    shading = lit * light * lightMult;
-
-    vec3 colorSample = uCloudAmbientColor * 0.95 * (1.0 - 0.35 * shading)
-      + uCloudLightColor * 0.9 * (0.1 + shading);
-    vec3 cloudSkyColor = complementSky(dir, dither, false, false);
-    float distanceRatio = (CLOUD_DISTANCE - lTraceXZ) / CLOUD_DISTANCE;
-    float fogFactor = pow(clamp(distanceRatio, 0.0, 1.0), 2.0) * 0.707;
-    colorSample *= 1.0 - 0.2 * max(uSunVisibility * uSunVisibility, uNightFactor);
-    colorSample = mix(cloudSkyColor, colorSample, fogFactor * 0.707);
-
-    float alpha = sqrt(clamp(distanceRatio, 0.0, 0.75) * 1.33333);
-    // Edge feathering: samples that just crossed the isosurface fade out toward the next step,
-    // so the dithered ray entry produces a soft gradient band instead of hard half-res stairs.
-    vec3 nextPosM;
-    float nextDensity = sampleCloudNoise(tracePos + traceAdd, nextPosM);
-    float edge = nextDensity > 0.0 ? 1.0 : clamp(density / 0.03, 0.0, 1.0);
-    alpha *= 0.5 + 0.5 * edge;
-    fragColor = vec4(colorSample, alpha);
-    return;
-  }
-
-  fragColor = vec4(0.0);
+  bool sky = depth >= 1.0;
+  vec4 pos = uInvViewProj * vec4(vUV * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+  vec3 rel = pos.xyz / pos.w - uCameraPos;
+  // No ray segment can reach the slab when its entire Y interval is outside it.
+  float y = uCameraPos.y - uCloudAltitude;
+  if (abs(y) > halfDeck && y * rel.y >= 0.0) { fragColor = vec4(0.0); return; }
+  if (!sky && abs(y) > halfDeck && abs(rel.y) < abs(y) - halfDeck) { fragColor = vec4(0.0); return; }
+  float jitter = fract(52.9829189 * fract(dot(floor(vUV * uResolution), vec2(0.06711056, 0.00583715))));
+  vec4 deck = traceDeck(uCameraPos, normalize(rel), sky ? 1e9 : length(rel), uLightDir, jitter, false, sky);
+  fragColor = vec4(deck.rgb * deck.a, deck.a);
 }`;
 

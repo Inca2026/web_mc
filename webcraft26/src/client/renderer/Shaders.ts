@@ -1,6 +1,10 @@
 // GLSL for the terrain pass. The lightmap is a 16x16 texture generated on the CPU
 // from core/lightmap.fsh so day/night changes never require a remesh.
 
+import { CLOUD_FIELD, CLOUD_TRACE } from './environment/ReimaginedClouds.js';
+import { VOLUME_TAP } from './post/VolumeShadows.js';
+import { SCENE_LIGHTING } from './SceneLighting.js';
+import { WATER_REFLECTION } from './WaterReflection.js';
 import { BAYER_GLSL, COMPLEMENT_SKY_GLSL } from './environment/ComplementSky.js';
 
 export const TERRAIN_VERT = `#version 300 es
@@ -28,7 +32,7 @@ out vec2 vUV;
 flat out uint vLayer;
 out vec2 vLight;
 out vec4 vColor;
-out float vFogDepth;
+out float vRestHeight;
 out vec3 vWorldPos;
 
 void main() {
@@ -56,18 +60,20 @@ void main() {
   vLight = aLight;
   vColor = aColor;
   vWorldPos = world;
-  vFogDepth = length(world - uChunkOrigin) + 0.0;
+  vRestHeight = aPos.y + uChunkOrigin.y;
 }`;
 
 export const TERRAIN_FRAG = `#version 300 es
 precision highp float;
 precision highp sampler2DArray;
+precision highp sampler2D;
 
 in vec2 vUV;
 flat in uint vLayer;
 in vec2 vLight;
 in vec4 vColor;
 in vec3 vWorldPos;
+in float vRestHeight;
 
 uniform sampler2DArray uAtlas;
 uniform sampler2D uLightmap;
@@ -99,7 +105,8 @@ uniform float uCascadeCount;
 uniform float uCascadeSplit;
 uniform vec3 uSunDir;
 uniform vec3 uSunColor;
-uniform float uShadowTexel;
+uniform vec2 uShadowTexel;
+uniform int uFullPCF;
 /** Shadow strength gate: 1 with the sun up, 0 at night (vanilla has no moon shadows). */
 uniform float uShadowDay;
 
@@ -112,8 +119,6 @@ uniform sampler2D uSceneDepth;
 // highp to match the same uniform in TERRAIN_VERT (precision must agree on link).
 uniform highp ivec2 uWaterLayers;
 uniform mat4 uViewProj;
-uniform mat4 uInvViewProj;
-uniform vec2 uResolution;
 uniform float uWaveTime;
 
 // Water refraction (Complementary Reimagined lib/materials/materialMethods/refraction.glsl,
@@ -131,13 +136,7 @@ uniform float uRefractionIntensity;
 // high/ultra): stars and the cloud deck are part of the reflected sky, not just the gradient.
 // The coverage field is the same generated 256^2 texture the volumetric cloud pass samples.
 uniform int uSkyReflectEffects;
-uniform sampler2D uCloudNoise;
-uniform vec3 uCloudAmbientColor;
-uniform vec3 uCloudLightColor;
-// Cloud shadows (CLOUD_SHADOWS): project the fragment onto the cloud deck and sample the same
-// coverage field as the volumetric clouds; uCloudShadows = 0 keeps the unshadowed result.
-uniform float uCloudAltitude;
-uniform float uCloudWind;
+uniform int uReflectDeck;
 uniform int uCloudShadows;
 
 // Water caustics (C4): Complementary Reimagined program/shadow.glsl:114-142 replaces the shadow
@@ -183,17 +182,16 @@ vec3 getStars(vec2 starCoord, float VdotU, float VdotS) {
   return 40.0 * star * vec3(0.38, 0.4, 0.5);
 }
 
-// cloudCoord.glsl GetRoundedCloudCoord (same grid as the volumetric cloud pass).
-vec2 reflCloudCoord(vec2 pos, float roundness) {
-  vec2 coord = pos.yx + 0.5;
-  vec2 signCoord = sign(coord);
-  coord = abs(coord) + 1.0;
-  vec2 i = floor(coord);
-  vec2 f = coord - i;
-  f = smoothstep(vec2(0.5 - roundness), vec2(0.5 + roundness), f);
-  coord = i + f;
-  return (coord - 0.5) * signCoord / 256.0;
+${CLOUD_FIELD}
+${VOLUME_TAP}
+float deckVisibility(vec3 world) {
+  if (uUseShadows == 0) return 1.0;
+  float lit = volumeVisibility(uShadowMap, uLightViewProj, world);
+  if (lit < 0.0) lit = volumeVisibility(uShadowMap1, uLightViewProj1, world);
+  return lit < 0.0 ? 1.0 : mix(0.25, 1.0, lit);
 }
+${CLOUD_TRACE}
+${WATER_REFLECTION}
 
 /**
  * lib/lighting/cloudShadows.glsl (CLOUDS_REIMAGINED branch): trace the fragment along the sun
@@ -205,10 +203,7 @@ float getCloudShadow(vec3 worldPos) {
   float distToLayer = uCloudAltitude - worldPos.y;
   if (distToLayer <= 0.0) return 1.0;
   vec3 p = worldPos + uSunDir * (distToLayer / uSunDir.y);
-  p.z -= uCloudWind;             // ModifyTracePos: syncedTime wind (1 block/s)
-  p.x += uCloudAltitude * 64.0;
-  p.xz *= 0.07;                  // cloudNarrowness
-  float cloudSample = texture(uCloudNoise, reflCloudCoord(p.xz, 0.35)).b;
+  float cloudSample = coverAt(cloudGrid(p.xz), 0.35);
   cloudSample *= clamp(distToLayer * 0.1, 0.0, 1.0);
   // sqrt3(1 - |EdotL|) with the pack's sqrt3(x) = 1 - (1 - x)^8.
   cloudSample *= 1.0 - pow(abs(uSunDir.x), 8.0);
@@ -238,40 +233,6 @@ vec3 waterCaustic(vec2 surfaceXZ, float time) {
 }
 
 /**
- * DoSkyEffectReflection (reflectionBackground.glsl): stars first, then the cloud deck
- * composited over them. The deck is a single coverage sample at the 192-block plane shaded
- * with the CPU cloud colours - the reflection ray does not run the full slab march.
- */
-vec3 skyReflectionEffects(vec3 dir, float dither) {
-  vec3 effect = vec3(0.0);
-  float VdotU = dir.y;
-  float VdotS = dot(dir, uSunWorldDir);
-  if (VdotU > 0.0) {
-    vec2 starCoord = dir.xz / (dir.y + length(dir.xz) * 0.5);
-    starCoord.x += 0.006 * uWaveTime;
-    effect += getStars(starCoord, VdotU, VdotS);
-  }
-
-  const float CLOUD_ALT = 192.33;
-  if (abs(dir.y) > 1e-4) {
-    float t = (CLOUD_ALT - uCameraPos.y) / dir.y;
-    if (t > 0.0 && t < 4000.0) {
-      vec3 p = uCameraPos + dir * t;
-      p.z -= uWaveTime;
-      p.x += CLOUD_ALT * 64.0;
-      p.xz *= 0.07;
-      vec3 cloudColor = uCloudAmbientColor * 0.62 + uCloudLightColor * 0.54;
-      if (texture(uCloudNoise, reflCloudCoord(p.xz, 0.125)).b > 0.25) {
-        float ratio = (4000.0 - t) / 4000.0;
-        float alpha = sqrt(clamp(ratio, 0.0, 0.75) * 1.33333);
-        effect = mix(effect, cloudColor, alpha);
-      }
-    }
-  }
-  return effect;
-}
-
-/**
  * Manual depth compare with 5x5 PCF. The old 3x3 at 1.5 texel spacing left visible stair-steps
  * on large flat surfaces ("banded" shadows); 5x5 at 1.0 texel plus the normal offset below is
  * smooth at the same tap count per axis budget.
@@ -291,9 +252,20 @@ float sampleShadow(sampler2D smap, mat4 lvp, vec3 wp, vec3 n, float ndl, float t
   vec3 ndc = sc.xyz / sc.w;
   vec2 suv = ndc.xy * 0.5 + 0.5;
   if (suv.x < 0.005 || suv.x > 0.995 || suv.y < 0.005 || suv.y > 0.995) return 1.0;
+  if (abs(ndc.z) >= 1.0) return 1.0;
   float sdepth = ndc.z * 0.5 + 0.5;
   float ref = sdepth - mix(0.00018, 0.0009, slope);
   vec2 texelUV = 1.0 / vec2(textureSize(smap, 0));
+  // A tent over the nearest 3x3 neighbourhood for the interactive tiers. Keep
+  // the wider 25-tap kernel for ultra; spacing remains one true depth texel.
+  if (uFullPCF == 0) {
+    float lit = 0.0;
+    for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) {
+      float sampleDepth = textureLod(smap, suv + vec2(x, y) * texelUV, 0.0).r;
+      lit += step(ref, sampleDepth) * float((2 - abs(x)) * (2 - abs(y)));
+    }
+    return lit / 16.0;
+  }
   float sum = 0.0;
   for (int sx = -2; sx <= 2; sx++) {
     for (int sy = -2; sy <= 2; sy++) {
@@ -304,6 +276,8 @@ float sampleShadow(sampler2D smap, mat4 lvp, vec3 wp, vec3 n, float ndl, float t
   return sum / 25.0;
 }
 
+${SCENE_LIGHTING}
+
 /**
  * lib/lighting/ggx.glsl GetNoHSquared + GGX (Horizon Zero Dawn area light approximation),
  * transcribed from the uploaded Complementary Reimagined r5.9.3 pack.
@@ -312,7 +286,7 @@ float getNoHSquared(float radiusTan, float NoL, float NoV, float VoL) {
   float radiusCos = 1.0 / sqrt(1.0 + radiusTan * radiusTan);
   float RoL = 2.0 * NoL * NoV - VoL;
   if (RoL >= radiusCos) return 1.0;
-  float rOverLengthT = radiusCos * radiusTan / sqrt(1.0 - RoL * RoL);
+  float rOverLengthT = radiusCos * radiusTan / sqrt(max(1.0 - RoL * RoL, 1e-8));
   float NoTr = rOverLengthT * (NoV - RoL * NoL);
   float VoTr = rOverLengthT * (2.0 * NoV * NoV - 1.0 - RoL * VoL);
   float triple = sqrt(clamp(1.0 - NoL * NoL - NoV * NoV - VoL * VoL + 2.0 * NoL * NoV * VoL, 0.0, 1.0));
@@ -322,7 +296,7 @@ float getNoHSquared(float radiusTan, float NoL, float NoV, float VoL) {
   float xNum = q * (-0.5 * p + 0.25 * VoBr * NoLVTr);
   float xDenom = p * p + s * (s - 2.0 * p) + NoLVTr * ((NoL * radiusCos + NoV) * VoLVTr * VoLVTr
     + q * (-0.5 * (VoLVTr + VoL * radiusCos) - 0.5));
-  float twoX1 = 2.0 * xNum / (xDenom * xDenom + xNum * xNum);
+  float twoX1 = 2.0 * xNum / max(xDenom * xDenom + xNum * xNum, 1e-12);
   float sinTheta = twoX1 * xDenom;
   float cosTheta = 1.0 - twoX1 * xNum;
   NoTr = cosTheta * NoTr + sinTheta * NoBr;
@@ -331,13 +305,14 @@ float getNoHSquared(float radiusTan, float NoL, float NoV, float VoL) {
   float newVoL = VoL * radiusCos + VoTr;
   float NoH = NoV + newNoL;
   float HoH = 2.0 * newVoL + 2.0;
-  return clamp(NoH * NoH / HoH, 0.0, 1.0);
+  return clamp(NoH * NoH / max(HoH, 1e-8), 0.0, 1.0);
 }
 
 float ggx(vec3 normalM, vec3 geoNormal, vec3 nViewPos, vec3 lightVec, float NdotLmax0, float smoothnessG) {
   smoothnessG = skySqrt1(smoothnessG * 0.9 + 0.1);
   float roughnessP = 1.35 - smoothnessG;
   float roughness = skyPow2(skyPow2(roughnessP));
+  if (NdotLmax0 <= 0.0) return 0.0;
   vec3 halfVec = normalize(lightVec - nViewPos);
   float dotLH = clamp(dot(halfVec, lightVec), 0.0, 1.0);
   float dotNV = dot(normalM, -nViewPos);
@@ -347,7 +322,7 @@ float ggx(vec3 normalM, vec3 geoNormal, vec3 nViewPos, vec3 lightVec, float Ndot
   float f0 = 0.05;
   float F = exp2((-5.55473 * dotLH - 6.98316) * dotLH) * (1.0 - f0) + f0;
   float NdotLmax0M = skySqrt3(NdotLmax0 * max(dot(geoNormal, lightVec), 0.0));
-  float specular = max(NdotLmax0M * D * F / skyPow2(dotLH), 0.0);
+  float specular = max(NdotLmax0M * D * F / max(skyPow2(dotLH), 1e-8), 0.0);
   specular = specular / (0.125 * specular + 1.0);
   return specular;
 }
@@ -422,30 +397,15 @@ void main() {
     if (uDebug == 12) { fragColor = vec4(n * 0.5 + 0.5, 1.0); return; }
     if (uDebug == 15) { fragColor = vec4(vec3(getCloudShadow(vWorldPos)), 1.0); return; }
     if (uDebug == 13) { fragColor = vec4(vec3(ndl), 1.0); return; }
-    if (ndl > 0.0) {
-      float lit = sampleShadow(uShadowMap, uLightViewProj, vWorldPos, n, ndl, uShadowTexel);
-      if (uCascadeCount > 1.5) {
-        // Blend into the far cascade across the last 15% of the near extent so the switch is
-        // invisible; beyond the far extent the map fades out instead of ending in a hard edge.
-        float dist = length(vWorldPos.xz - uCameraPos.xz);
-        float farLit = sampleShadow(uShadowMap1, uLightViewProj1, vWorldPos, n, ndl, uShadowTexel);
-        lit = mix(lit, farLit, smoothstep(uCascadeSplit * 0.85, uCascadeSplit, dist));
-      }
-      // CLOUD_SHADOWS: cloud cover between the fragment and the sun dims the direct term only.
-      lit *= getCloudShadow(vWorldPos);
-      if (uDebug == 11) { fragColor = vec4(vec3(lit), 1.0); return; }
-      // deep shade / caves keep the lightmap value only, like the vanilla direct term.
-      // vLight.x is the SKY light (vLight = (sky, block)); the lightmap sample uses vLight.yx.
-      float skyMask = smoothstep(0.0, 0.55, vLight.x / 15.0);
-      // The vanilla lightmap ALREADY contains the sun's brightness and colour. Adding a second
-      // sun on top made every lit surface ~50% brighter than vanilla, which read as oversaturated
-      // neon ("the shader makes all colours too vivid"). The shadow map now only attenuates the
-      // direct/sky component: lit = 1, shadow keeps 55% ambient. uShadowDay is computed from the
-      // SUN's elevation (not uSunDir, which is the moon at night), so the night lightmap is untouched.
-      float sunUp = uShadowDay;
-      float shadow = mix(1.0, mix(0.55, 1.0, lit), skyMask * ndl * sunUp);
-      color = albedo * (blockLight + skyLight * causticMul * shadow);
-    }
+    // mainLighting.glsl:124-136: SIDE_SHADOWING wraps diffuse light onto vertical
+    // faces. SectionMesher.swayWeightOf identifies foliage for two-sided transmission.
+    float diffuse = vColor.a < 0.996 ? 1.0 : max(dot(n, uSunDir) + 0.4, 0.0) * 0.714;
+    float lit = diffuse > 0.0 ? surfaceVisibility(vWorldPos, n, ndl) : 0.0;
+    if (uDebug == 11) { fragColor = vec4(vec3(lit), 1.0); return; }
+    float skyLevel = clamp(vLight.x / 15.0, 0.0, 1.0);
+    vec3 skyPart = skyLight * causticMul * skyIllumination(skyLevel, diffuse, lit);
+    vec3 localEnergy = blockEnergy(vLight.y / 15.0, skyLevel, diffuse * lit * uShadowTime);
+    color = albedo * sqrt(localEnergy + skyPow2(skyPart));
   }
 
   // Foliage directional sheen (conservative, total < 0.25): swaying vegetation carries its wind
@@ -478,7 +438,10 @@ void main() {
       && (int(vLayer) == uWaterLayers.x || int(vLayer) == uWaterLayers.y)) {
     // gbuffers_water.glsl:216-220 + water.glsl Step 2: default WATER_STYLE 1 keeps the geometric
     // normal (no normal map), so the surface is a plane mirror modulated by Fresnel.
-    vec3 geoNormal = normalize(cross(dFdx(vWorldPos), dFdy(vWorldPos)));
+    // Waving displaces vertices, not the style-1 geometric normal. Use the undeformed
+    // face so two triangles in the same quad do not reflect different shorelines.
+    vec3 rest = vec3(vWorldPos.x, vRestHeight, vWorldPos.z);
+    vec3 geoNormal = normalize(cross(dFdx(rest), dFdy(rest)));
     if (geoNormal.y < 0.0) geoNormal = -geoNormal;
     vec3 nViewPos = normalize(vWorldPos - uCameraPos);
     float VdotN = dot(nViewPos, geoNormal);
@@ -489,116 +452,45 @@ void main() {
     float lViewPos = length(vWorldPos - uCameraPos);
     float dither = bayer64(gl_FragCoord.xy);
 
-    // reflections.glsl Method 1 (WORLD_SPACE_REFLECTIONS_INTERNAL == -1 -> rEdge 0.6/0.55,
-    // 30 samples, 6 refinements). Distances are world-space; the march itself is the pack's.
-    vec2 rEdge = vec2(0.6, 0.55);
-    vec3 start = vWorldPos + normalM * (lViewPos * 0.025 * (1.0 - fresnel) + 0.05);
-    vec3 vector = reflect(nViewPos, normalM) * 0.5;
-    vec3 rayPos = start + vector;
-    vec3 tvector = vector;
-    int sr = 0;
-    float err = 9999999.0;
-    float sampleDepth = 1.0;
-    vec3 refPos = vec3(0.0);
-    vec3 rfragpos = vec3(0.0);
-    for (int i = 0; i < 30; i++) {
-      vec4 clip = uViewProj * vec4(rayPos, 1.0);
-      if (clip.w <= 0.0) break;
-      refPos = clip.xyz / clip.w * 0.5 + 0.5;
-      if (abs(refPos.x - 0.5) > rEdge.x || abs(refPos.y - 0.5) > rEdge.y) break;
-
-      sampleDepth = texture(uSceneDepth, refPos.xy).r;
-      vec4 unproj = uInvViewProj * vec4(refPos.xy * 2.0 - 1.0, sampleDepth * 2.0 - 1.0, 1.0);
-      rfragpos = unproj.xyz / unproj.w;
-
-      err = length(rayPos - rfragpos);
-      if (err * 0.33333 < length(vector)) {
-        sr++;
-        if (sr >= 6) break;
-        tvector -= vector;
-        vector *= 0.1;
-      }
-      vector *= 2.0;
-      tvector += vector * (0.95 + 0.1 * dither);
-      rayPos = start + tvector;
-    }
-    float lViewPosRT = length(rfragpos);
-    float reflAlpha = 0.0;
-    vec3 sceneRefl = vec3(0.0);
-    bool possibleReflection = dot(normalize(rfragpos - start), geoNormal) > 0.0;
-    // SSR hit validity (fixes the "looking down shows an upside-down shore" artifact): seen
-    // from above, the reflected ray leaves the screen or lands on underwater/shore pixels whose
-    // depth still passes the relative-err test, painting unrelated terrain as a reflection.
-    // A water-plane mirror can only bounce off geometry ABOVE the water surface within a sane
-    // distance - anything else falls back to the GetSky reflection below.
-    bool hitAboveWater = rfragpos.y > vWorldPos.y + 0.1;
-    bool hitInRange = lViewPosRT - lViewPos < 256.0;
-    // View steepness vs. the water plane: 0 = glancing (keep full SSR), 1 = straight down.
-    // The pack lets GetSky dominate at steep angles (skyFadeM in the cloud/water reflection
-    // code), so the SSR weight smoothly drops to 0 as the view becomes perpendicular.
-    float steepness = clamp(-VdotN, 0.0, 1.0);
-    if (sampleDepth < 1.0 && possibleReflection && hitAboveWater && hitInRange
-        && err * (1.0 - fresnel) < 1.0 + lViewPosRT * 0.2) {
-      vec2 absPos = abs(refPos.xy - 0.5);
-      vec2 cdist = absPos / rEdge;
-      reflAlpha = clamp(1.0 - pow(max(cdist.x, cdist.y), 50.0), 0.0, 1.0);
-      if (uDebug == 16) {
-        fragColor = vec4(reflAlpha, err, sampleDepth, 1.0);
-        return;
-      }
-      if (reflAlpha > 0.001) {
-        vec2 edgeFactor = skyPow2(skyPow2(skyPow2(cdist)));
-        refPos.y += (dither - 0.5) * (0.05 * (edgeFactor.x + edgeFactor.y));
-        sceneRefl = texture(uSceneColor, refPos.xy).rgb;
-        edgeFactor.x = skyPow2(edgeFactor.x);
-        edgeFactor = vec2(1.0) - edgeFactor;
-        float lum = dot(sceneRefl, vec3(0.299, 0.587, 0.114));
-        reflAlpha *= pow(edgeFactor.x * edgeFactor.y, 2.0 + 3.0 * lum);
-      }
-      reflAlpha *= clamp(lViewPosRT - lViewPos + 3.0, 0.0, 1.0);
-      // Grazing-angle gate: at steep view angles the screen-space weight fades to 0 so the
-      // sky reflection dominates; shoreline (glancing) reflections are unchanged.
-      // GLSL leaves smoothstep(edge0, edge1) undefined when edge0 >= edge1; a reversed
-      // smoothstep(1.0, 0.6, x) decay flickered between drivers / frames
-      // (the "looking straight down flashes" report), so the falloff is expressed as
-      // 1.0 - smoothstep(0.55, 0.95, steepness) instead.
-      reflAlpha *= 1.0 - smoothstep(0.55, 0.95, steepness);
-    } else if (uDebug == 16) {
-      fragColor = vec4(0.0, err, sampleDepth, 1.0);
-      return;
-    }
-
-    // AddBackgroundReflection: GetSky in the reflected direction * GetSkyLightFactor, plus the
-    // WATER_STYLE 1 GGX highlight (gbuffers_water.glsl Step 4 + ggx.glsl).
-    vec3 reflDir = normalize(reflect(nViewPos, normalM));
+    vec3 surface = vWorldPos - uCameraPos;
+    vec3 reflDir = reflect(nViewPos, normalM);
+    vec4 hit = traceMirror(surface, normalM, reflDir, fresnel);
+    if (uDebug == 16) { fragColor = vec4(hit.a, 0.0, 0.0, 1.0); return; }
     float lmY = min(((vLight.x + 0.5) / 16.0) * 1.07, 1.0);
     float skyLightFactor = max(lmY - 0.7, 0.0) * 3.33333;
     skyLightFactor *= skyLightFactor;
-    // shadowMult on water is 1.0, so the pack's max() term is a constant 0.333333.
-    skyLightFactor = max(skyLightFactor, 0.333333);
-    vec3 skyBase = complementSky(reflDir, dither, true, true);
-    if (uSkyReflectEffects == 1) skyBase += skyReflectionEffects(reflDir, dither);
+    float NdotLmax0 = max(dot(normalM, uSunDir), 0.0);
+    float sunlit = NdotLmax0 > 0.0 ? surfaceVisibility(vWorldPos, normalM, NdotLmax0) : 0.0;
+    skyLightFactor = max(skyLightFactor, sunlit * 0.333333);
+    // A fully resolved SSR pixel needs neither an atmospheric march nor a GGX fallback.
+    bool needSky = hit.a < 1.0 || uDebug == 20;
+    vec3 skyBase = needSky ? reflectedSky(surface, normalM, reflDir, dither) : vec3(0.0);
     vec3 skyRefl = skyBase * skyLightFactor;
     if (uDebug == 20) { fragColor = vec4(skyBase.r, skyRefl.r, 0.0, 1.0); return; }
 
     float highlightMult = min(skyPow2(skyPow2(dot(tex.rgb, tex.rgb) * 0.4)), 0.5);
     highlightMult *= (16.0 - 15.0 * fresnel2) * (uSunVisibility > 0.5 ? 0.85 : 0.425);
-    float NdotLmax0 = max(dot(normalM, uSunWorldDir), 0.0);
-    float specular = ggx(normalM, geoNormal, nViewPos, uSunWorldDir, NdotLmax0, 0.5);
-    skyRefl += specular * uHighlightColor * highlightMult * uInvRainFactor;
+    float specular = needSky ? ggx(normalM, geoNormal, nViewPos, uSunDir, NdotLmax0, 0.5) : 0.0;
+    skyRefl += specular * uHighlightColor * highlightMult * uInvRainFactor * sunlit;
 
-    vec3 reflection = mix(skyRefl, sceneRefl, reflAlpha);
+    vec3 reflection = mix(skyRefl, hit.rgb, hit.a);
     float reflectMult = 0.5 + 0.5 * max(geoNormal.y, 0.0);   // water.glsl Step 4
     float fresnelM = (skyPow3(fresnel) * 0.85 + 0.15) * reflectMult;
-    color = mix(color, reflection, fresnelM);
 
     // Water alpha (water.glsl Step 3 + Step 4): sqrt1 of the sprite alpha, distance-based water
     // fog opacity, then fade to opaque at grazing angles.
-    vec2 screenUV = gl_FragCoord.xy / uResolution;
+    // The opaque snapshot uses the dynamic 3D target, not the display canvas.
+    vec2 screenUV = gl_FragCoord.xy / vec2(textureSize(uSceneDepth, 0));
     float depthT = texture(uSceneDepth, screenUV).r;
-    vec4 unprojT = uInvViewProj * vec4(screenUV * 2.0 - 1.0, depthT * 2.0 - 1.0, 1.0);
-    float lViewPosT = length(unprojT.xyz / unprojT.w - uCameraPos);
+    float lViewPosT = lViewPos * eyeDepth(depthT) * gl_FragCoord.w;
     float waterFog = max(0.0, 1.0 - exp((lViewPos - lViewPosT) * 0.075));
+    // water.glsl:3-23,196-199: WATERCOLOR_MODE 3, WATER_STYLE 1 and BRIGHT_CAVE_WATER.
+    vec3 tint = max(vColor.rgb, vec3(0.0, 0.39, 0.0));
+    vec3 pigment = skyPow2(tex.rgb) * skySqrt1(tint) * vec3(1.0, 0.85, 0.8);
+    pigment *= 2.5 - skySqrt2(waterFog) - 0.5 * lmY;
+    vec3 waterLight = skyLight * skyIllumination(lmY, NdotLmax0, sunlit);
+    vec3 waterEnergy = blockEnergy(vLight.y / 15.0, lmY, NdotLmax0 * sunlit * uShadowTime);
+    color = mix(pigment * sqrt(skyPow2(waterLight) + waterEnergy), reflection, fresnelM);
     alpha = skySqrt1(tex.a) * (0.25 + 0.75 * waterFog);
     alpha = mix(alpha, 1.0, fresnel4);
 
@@ -606,22 +498,16 @@ void main() {
     // composite with the opaque colortex behind the water; the forward pass reproduces the
     // same result by replacing the background under the water with the refracted sample and
     // compositing the water colour over it as an opaque pixel.
-    if (uRefraction == 1) {
-      float depth1 = texture(uSceneDepth, screenUV).r;
-      if (depth1 < 1.0) {
-        // GetApproxDistance(depth) = near * far / (far - depth * far)
-        float approx0 = uNear * uFar / (uFar - gl_FragCoord.z * uFar);
-        float approx1 = uNear * uFar / (uFar - depth1 * uFar);
-        float depthDif = clamp(approx1 - approx0, 0.0, 1.0);
-        vec2 worldPosRM = vWorldPos.xz * 0.02 + vWorldPos.y * 0.01 + 0.01 * uWaveTime;
-        vec2 refractNoise = texture(uNoise, worldPosRM).rb - vec2(0.5);
-        refractNoise *= uRefractionIntensity * uProjScale / (3.0 + lViewPos);
-        refractNoise *= 0.015;               // WATER_STYLE < 3
-        refractNoise *= depthDif;
-        vec3 refracted = texture(uSceneColor, screenUV + refractNoise).rgb;
-        color = mix(refracted, color, alpha);
-        alpha = 1.0;
-      }
+    if (uRefraction == 1 && depthT < 1.0) {
+      float depthDif = clamp(eyeDepth(depthT) - 1.0 / gl_FragCoord.w, 0.0, 1.0);
+      vec2 worldPosRM = vWorldPos.xz * 0.02 + vWorldPos.y * 0.01 + 0.01 * uWaveTime;
+      vec2 noise = texture(uNoise, worldPosRM).rb - vec2(0.5);
+      vec2 offset = noise * uRefractionIntensity * uProjScale * 0.015 * depthDif / (3.0 + lViewPos);
+      vec2 shifted = screenUV + offset;
+      // Foreground blocks must not bleed across a refracted shoreline.
+      if (texture(uSceneDepth, shifted).r <= gl_FragCoord.z) shifted = screenUV;
+      color = mix(texture(uSceneColor, shifted).rgb, color, alpha);
+      alpha = 1.0;
     }
   }
 

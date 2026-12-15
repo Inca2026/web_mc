@@ -114,7 +114,7 @@ export class MobRenderer extends EntityRenderer<Entity> {
   private readonly armorLayers: EntityLayer[] = [];
   private readonly villagerLayers: EntityLayer[] = [];
 
-  constructor(private readonly typeName: string) {
+  constructor(private readonly typeName: string, private readonly avatar?: BakedModel) {
     super();
     this.entry = MODEL_REGISTRY[typeName];
     this.extraScale = EXTRA_SCALE[typeName] ?? 1;
@@ -127,7 +127,7 @@ export class MobRenderer extends EntityRenderer<Entity> {
   getModel(e: Entity): BakedModel {
     // AgeableMobRenderer: babies render the dedicated baby mesh (villager).
     if (this.typeName === 'villager' && (e as Villager).isBaby()) return BabyVillagerModel;
-    return this.entry.model;
+    return this.avatar ?? this.entry.model;
   }
   getTextureKey(e: Entity): string {
     if (this.typeName === 'villager' && (e as Villager).isBaby()) return 'villager/villager_baby';

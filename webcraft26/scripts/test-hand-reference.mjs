@@ -53,7 +53,8 @@ try {
   await new Promise((r) => setTimeout(r, 1200));
 
   const stage = await prepareStage(page, {
-    radius: 6, floor: 'grass_block', camera: { yaw: 30, pitch: 22 },
+    // Cover the whole reference ROI; clouds through a short platform also match stoneBBox.
+    radius: 18, floor: 'grass_block', camera: { yaw: 30, pitch: 22 },
   });
   await waitTicks(page, 10);
 

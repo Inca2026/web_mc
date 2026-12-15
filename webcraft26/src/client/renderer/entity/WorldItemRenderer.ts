@@ -202,6 +202,11 @@ export class WorldItemRenderer {
     return false;
   }
 
+  /** Borrow the same uploaded geometry for ItemInHandLayer, without its ground pose. */
+  heldBlockParts(itemId: number): readonly GpuPart[] | undefined {
+    return this.ensureItem(itemId)?.parts;
+  }
+
   private ensureItem(itemId: number): GpuItem | null {
     if (this.items.has(itemId)) return this.items.get(itemId) ?? null;
     const entry = this.entryOf(itemId);

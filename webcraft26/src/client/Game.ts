@@ -8,6 +8,9 @@ import { Player, TICK_MS, JUMP_VELOCITY, type PlayerInput } from '../vanilla/wor
 import { ModelSource } from './renderer/model/ModelSource.js';
 import { TextureManager } from './renderer/TextureManager.js';
 import { BiomeColors } from './renderer/BiomeColors.js';
+import { PlayerSkin } from './renderer/PlayerSkin.js';
+import { LocalAvatar } from './renderer/entity/LocalAvatar.js';
+import { cycleView, detachCamera, type Perspective } from './renderer/PlayerCamera.js';
 import { LevelRenderer, redstoneWireTint, type Camera } from './renderer/LevelRenderer.js';
 import { FramePacer } from './FramePacer.js';
 import { LevelChunk as Chunk } from '../vanilla/world/level/chunk/LevelChunk.js';
@@ -351,6 +354,10 @@ export class Game {
   private caveSoundTimer = 0;
   /** First-person arm / held item / screen effects (hand package). */
   handRenderer!: HandRenderer;
+  skin!: PlayerSkin;
+  perspective: Perspective = 'first';
+  private readonly avatar = new LocalAvatar();
+  private readonly visibleEntities: Entity[] = [];
   /** Block breaking decal (hand package). */
   breakingOverlay!: BreakingOverlay;
   /** Screenshot harness: force the break overlay progress (0 = use the live mining progress). */
@@ -708,7 +715,7 @@ export class Game {
     this.worldItemRenderer = new WorldItemRenderer(this.gl, this.mc, this.models, this.textures);
     this.entityRenderer.setWorldItems(this.worldItemRenderer);
     // Mobs hold the real item model (ItemInHandLayer): bow/sword are the vanilla sprites.
-    this.heldItemRenderer = new HeldItemRenderer(this.gl, this.textures);
+    this.heldItemRenderer = new HeldItemRenderer(this.gl, this.textures, this.worldItemRenderer);
     this.entityRenderer.setHeldItems(this.heldItemRenderer);
     // A type without a renderer would spawn invisible and still attack: take it out of natural spawning and /summon.
     ENTITY_TYPES.forEach((t) => { if (t.factory && !this.entityRenderer.canRender(t.name)) t.factory = null; });
@@ -758,12 +765,15 @@ export class Game {
     // every pass exists. Live changes reach the same fields through onOptionChange below.
     this.skyRenderer.celestialStyle = this.options.celestialStyle;
     this.cloudRenderer.setQuality(this.options.cloudsQuality);
+    this.renderer.post.cloudQuality = this.cloudRenderer.quality;
     this.renderer.cloudShadowsEnabled = this.options.cloudShadows;
     this.renderer.post.volumetricEnabled = this.options.volumetricLight;
     this.renderer.skyReflectionEffects = this.options.skyReflection;
     await this.weatherRenderer.init();
     await this.particles.init({ blockArray: this.textures.block.texture });
     await this.handRenderer.init('/mc');
+    this.skin = new PlayerSkin(this.textures, this.entityRenderer, this.handRenderer);
+    await this.skin.init();
     await this.breakingOverlay.init();
 
     // The spawn area has been generating in the background since `Generating terrain`; from here
@@ -1025,6 +1035,10 @@ export class Game {
       // 3D player preview for the inventory screens (FBO render + readback in the dispatcher).
       // Armor slots 39..36 are passed in head/chest/legs/feet order, like the render state's
       // equipment (vanilla InventoryScreen draws the worn armor on the preview model).
+      skin: this.skin,
+      renderSkinPreview: (size, turn, pitch) => this.entityRenderer.renderPreview(
+        this.player.pos, this.level, size, 0, pitch, [], turn,
+      ),
       renderEntityPreview: (size, yawRad, pitchRad) => {
         const inv = this.survival.inventory;
         const equipment = [39, 38, 37, 36].map((slot) => {
@@ -1059,6 +1073,7 @@ export class Game {
             this.skyRenderer.celestialStyle = value === 'procedural' ? 'procedural' : 'textured';
           } else if (key === 'cloudsQuality') {
             this.cloudRenderer.setQuality(value === 'off' ? 'off' : value === 'fast' ? 'fast' : 'fancy');
+            this.renderer.post.cloudQuality = this.cloudRenderer.quality;
           } else if (key === 'cloudShadows') {
             this.renderer.cloudShadowsEnabled = Boolean(value);
           } else if (key === 'volumetricLight') {
@@ -2847,6 +2862,15 @@ export class Game {
         return;
       }
       if (e.code === 'F3') { this.showDebug = !this.showDebug; e.preventDefault(); return; }
+      if (e.code === 'F5' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        if (!e.repeat) {
+          this.perspective = cycleView(this.perspective);
+          this.renderer.post.invalidateHistory();
+          this.hudValid = false;
+        }
+        return;
+      }
       if (e.code === 'F6') { this.setShaders(!this.renderer.shadersEnabled); e.preventDefault(); return; }
       if (e.code === 'Escape') { this.openScreen('pause'); e.preventDefault(); return; }
       if (e.code === 'KeyQ' && !e.repeat) {
@@ -7010,6 +7034,7 @@ export class Game {
     // mining progress (BlockBreaking); replaces the hand-written breakProgress loop
     this.updateMining();
     // first-person animations (swing / equip / bob) advance on the same 20 Hz clock
+    this.avatar.tick(this.player);
     this.handRenderer.tick(this.player, this.survival, this.eatingRemaining, this.eatingDuration);
     this.playStepSound();
 
@@ -7404,6 +7429,7 @@ export class Game {
       aspect: this.targetW / this.targetH,
     };
 
+    const distance = detachCamera(camera, this.perspective, this.level);
     gl.viewport(0, 0, this.targetW, this.targetH);
     // Sky access at the eye. With sky light 0 the camera is fully covered: in a correct world no
     // part of the sky can be seen, so a bright sky/fog background only shows through a missing
@@ -7438,6 +7464,9 @@ export class Game {
     // Everything below this line is drawn into the HDR scene target when shaders are on.
     // Off mode binds nothing, so this is the exact pre-shader code path (pixel identical).
     this.renderer.beginScene();
+    // PerfLog wraps the no-argument beginScene hook. A view switch must also update
+    // the sky immediately, not just the terrain at the end of this frame.
+    this.renderer.updateMatrices(camera);
 
     // chunks are rebuilt lazily; do it before drawing
     // OpusMC frame pacing: spend only the measured spare time on meshing. When a chunk was just
@@ -7447,9 +7476,7 @@ export class Game {
     this.renderer.update(this.level, camera.x, camera.z, meshBudget, camera.y);
     this.frameChunkMs += performance.now() - meshStart;
 
-    // Sky / clouds replace LevelRenderer.renderSky(): the old pass is NOT called any more, so the
-    // sky is drawn exactly once. They use the matrices of the previous frame (renderer.render()
-    // below is what refreshes them); a 16 ms stale camera basis is invisible at infinite distance.
+    // Sky, terrain and entities use the same detached camera.
     // NOTE: SkyRenderer's timeOfDay is `dayTime / 24000` (0 = sunrise, .25 = noon). That is *not*
     // ClientLevel.getTimeOfDay(), which is phase-shifted by -0.75 (0 = midnight), so convert.
     const skyPhase = (((this.level.time % DAY_LENGTH) + DAY_LENGTH) % DAY_LENGTH) / DAY_LENGTH;
@@ -7500,8 +7527,16 @@ export class Game {
         const lid = this.chestLids.get(`${Math.floor(stub.x)},${Math.floor(stub.y)},${Math.floor(stub.z)}`);
         state.open = lid ? lid.oOpen + (lid.open - lid.oOpen) * partial : 0;
       }
+      const entities = this.entityManager.getEntities();
+      // Do not draw the inside of the head when a wall pushes the eye into the player.
+      const showPlayer = this.perspective !== 'first' && distance > this.player.width / 2;
+      if (showPlayer) {
+        this.visibleEntities.length = 0;
+        for (const e of entities) this.visibleEntities.push(e);
+        this.visibleEntities.push(this.avatar.sync(this.player, this.level, this.survival, this.tickCount));
+      }
       this.entityRenderer.render(
-        this.entityManager.getEntities(),
+        showPlayer ? this.visibleEntities : entities,
         this.renderer.viewProjection,
         { x: camera.x, y: camera.y, z: camera.z },
         partial,
@@ -7565,7 +7600,7 @@ export class Game {
     // passes (SSAO/TAA) need the world depth, so snapshot it before the hand pass wipes the buffer:
     // TAA therefore treats the hand as disoccluded (always current frame) and never ghosts it.
     this.renderer.captureDepthForPost();
-    if (this.screens.current === null) {
+    if (this.screens.current === null && this.perspective === 'first') {
       // ItemInHandRenderer: the raised shield is drawn in the hand that holds it.
       const blockingHand: 0 | 1 | null = this.isShieldBlocking()
         ? (this.survival.getSelectedStack().item?.name === 'shield' ? 0 : 1)
@@ -7575,17 +7610,13 @@ export class Game {
         this.eatingRemaining, this.eatingDuration,
       );
     }
-    // The composite blends the volumetric clouds over the final colour, so they must see the
-    // arm in the depth they terminate against (the pre-hand copy reports sky behind the arm).
-    this.renderer.captureDepthForClouds();
-
     // Resolve the HDR frame (SSAO + TAA -> bloom -> tonemap -> FXAA) into the default framebuffer.
     this.renderer.endScene();
 
     // With shaders on the volumetric clouds are blended inside endScene(). Drawing rain before
     // that let every cloud pixel paint over the rain (the "clouds hide the rain" report).
     // Draw weather last instead; the default framebuffer has no scene depth, so the shader
-    // compares its clip depth against BOTH depth copies (post-hand + pre-hand, min) — the
+    // compares its clip depth against the live attachment and pre-hand snapshot (min) — the
     // hand pass clears the shared depth buffer, so the post-hand copy alone reads 1.0 for
     // every world pixel and rain would draw through terrain.
     if (this.renderer.shadersEnabled) {
@@ -7633,6 +7664,7 @@ export class Game {
     const offhand = offhandStack.isEmpty() ? null : toSlot(offhandStack);
 
     const state: HudState = {
+      thirdPerson: this.perspective !== 'first',
       // Player.getHealth() is in half-hearts (20 = full); HudState keeps the vanilla unit.
       hearts: Math.max(0, Math.ceil(this.survival.health)),
       maxHearts: this.survival.maxHealth,

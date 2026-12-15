@@ -59,6 +59,7 @@ try {
     m.renderer.shadersEnabled = true;
     m.renderer.post.setQuality('high');
     m.renderer.swayEnabled = false;
+    m.renderer.cloudShadowWind = 0;
     m.renderer.post.cloudsEnabled = true;
     m.renderer.post.cloudsStrength = 1;
     m.level.time = 6000;
@@ -67,7 +68,9 @@ try {
   // --- Scenario A: enclosed wall ring, whole frame is terrain -----------------
   const stage = await prepareStage(page, {
     y: 90,
-    radius: 6,
+    // The wall sits at radius 8. A radius-6 floor left an open strip through
+    // which streamed landscape changed between the two captures.
+    radius: 8,
     floor: 'stone',
     time: 6000,
     camera: { yaw: 0, pitch: 8, fov: 75 },

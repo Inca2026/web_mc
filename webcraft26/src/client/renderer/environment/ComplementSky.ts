@@ -146,6 +146,8 @@ export interface ComplementSkyUniforms {
   uSkyNightDown: Vec3;
   uSkySunsetDownP: Vec3;
   uHighlightColor: Vec3;
+  uDirectColor: Vec3;
+  uAmbientColor: Vec3;
   uCloudAmbientColor: Vec3;
   uCloudLightColor: Vec3;
   uSunWorldDir: Vec3;
@@ -289,6 +291,8 @@ export function complementSkyUniforms(sky: SkyState, rainLevel: number): Complem
     uSkyNightDown: nightDown,
     uSkySunsetDownP: sunsetDownP,
     uHighlightColor: highlightColor,
+    uDirectColor: lightColor,
+    uAmbientColor: ambientColor,
     uCloudAmbientColor: cloudAmbientColor,
     uCloudLightColor: cloudLightColor,
     uSunWorldDir: sunDir,
@@ -320,6 +324,8 @@ export function setComplementSkyUniforms(target: SkyUniformTarget, u: Complement
   target.set3f('uSkyNightDown', ...u.uSkyNightDown);
   target.set3f('uSkySunsetDownP', ...u.uSkySunsetDownP);
   target.set3f('uHighlightColor', ...u.uHighlightColor);
+  target.set3f('uDirectColor', ...u.uDirectColor);
+  target.set3f('uAmbientColor', ...u.uAmbientColor);
   target.set3f('uCloudAmbientColor', ...u.uCloudAmbientColor);
   target.set3f('uCloudLightColor', ...u.uCloudLightColor);
   target.set3f('uSunWorldDir', ...u.uSunWorldDir);

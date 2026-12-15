@@ -24,6 +24,7 @@
 import { GlProgram, createTexture2D, loadImage } from '../gl/Gl.js';
 import { ENTITY_VERT, ENTITY_FRAG, SHADOW_VERT, SHADOW_FRAG } from './EntityShaders.js';
 import { EntityBatch, EntityRenderer, FLOATS_PER_VERTEX, stackId } from './EntityRenderer.js';
+import type { BakedModel } from './model/ModelBox.js';
 import { MobRenderer } from './MobRenderer.js';
 import { MinecartRenderer } from './MinecartRenderer.js';
 import { BoatRenderer } from './BoatRenderer.js';
@@ -195,6 +196,21 @@ export class EntityRenderDispatcher {
     void this.init(base).catch(() => { /* headless / missing assets are non-fatal */ });
   }
 
+  /** Update the single player texture in place; HandRenderer borrows it. */
+  setAvatar(image: HTMLCanvasElement, model: BakedModel): WebGLTexture {
+    const gl = this.gl;
+    const id = this.texIdByKey.get(MODEL_REGISTRY.player.texture)!;
+    const tex = this.textures[id];
+    if (!tex) throw new Error('Player texture not initialized');
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, image);
+    this.renderers.set('player', new MobRenderer('player', model));
+    this.previewKey = '';
+    return tex;
+  }
+
   /** True when this entity type has a renderer (types without one would spawn invisible). */
   canRender(typeName: string): boolean { return this.renderers.has(typeName); }
 
@@ -341,7 +357,6 @@ export class EntityRenderDispatcher {
   private previewCanvas: HTMLCanvasElement | null = null;
   /** Cache key + time of the last preview bake (see renderPreview). */
   private previewKey = '';
-  private previewAt = 0;
   private readonly previewView = new Float32Array(16);
   private readonly previewProj = new Float32Array(16);
   private readonly previewVp = new Float32Array(16);
@@ -388,31 +403,22 @@ export class EntityRenderDispatcher {
     yawRad: number,
     pitchRad = 0,
     equipment: readonly (string | null)[] = [],
+    turn = 0,
   ): HTMLCanvasElement | null {
-    // The client Player is a physics object, not an Entity subclass; the renderers only need the
-    // render-state fields, so build the minimal record here. Vanilla's GUI entity is lit by
-    // Lighting.Entry.ENTITY_IN_UI (packed light 0xF000F0), i.e. full sky + full block light; every
-    // other level query (shadow collision, brightness) still goes to the real level.
-    const brightLevel = Object.create(level) as typeof level;
-    brightLevel.getSkyLight = () => 15;
-    brightLevel.getBlockLight = () => 15;
-    const entity = playerStub(player, brightLevel, equipment);
     const gl = this.gl;
     const w = Math.max(8, Math.floor(size));
     const h = Math.max(8, Math.floor(size * 1.35));
     if (!this.ensurePreviewTarget(w, h)) return null;
 
-    // The readPixels below is a GPU sync point. Running it every frame while an inventory is open
-    // showed up as `screens` 30 ms spikes and a 35 fps dip. The preview only changes with the
-    // size and the mouse-follow yaw, so reuse the last canvas unless the yaw moved ~1.4 degrees
-    // (or 200 ms passed, which covers an equipment change).
-    const key = `${w}x${h}|${Math.round(yawRad * 40)}|${Math.round(pitchRad * 40)}|${equipment.join(',')}`;
-    const now = performance.now();
-    if (this.previewCanvas && key === this.previewKey && now - this.previewAt < 200) {
-      return this.previewCanvas;
-    }
+    // Preview lighting is constant. The skin setter explicitly invalidates this
+    // cache; hovering a stationary pointer should never force a GPU readback.
+    const key = `${w}x${h}|${turn}|${Math.round(yawRad * 40)}|${Math.round(pitchRad * 40)}|${equipment.join(',')}`;
+    if (this.previewCanvas && key === this.previewKey) return this.previewCanvas;
     this.previewKey = key;
-    this.previewAt = now;
+    const brightLevel = Object.create(level) as typeof level;
+    brightLevel.getSkyLight = () => 15;
+    brightLevel.getBlockLight = () => 15;
+    const entity = playerStub(player, brightLevel, equipment);
 
     // InventoryScreen.extractEntityInInventoryFollowsMouse (26.2):
     //   bodyRot = 180 + xAngle*20, head yRot = xAngle*20, head xRot = -yAngle*20
@@ -443,7 +449,7 @@ export class EntityRenderDispatcher {
     // LivingEntityRenderer applies RY(180 - bodyRot); the preview camera sits at +Z looking
     // toward -Z, so bodyRot = yawDeg turns the model's front (-Z) toward the camera. The old
     // `180 + yawDeg` (copied from the vanilla GUI's R_Z(180) camera) showed Steve's back.
-    const bodyRot = yawDeg;
+    const bodyRot = yawDeg + turn;
     entity.yaw = bodyRot;              // fallback when yBodyRot is absent
     stub.yRotO = bodyRot;
     stub.yBodyRot = bodyRot;

@@ -16,6 +16,7 @@ import type { TextureManager } from './TextureManager.js';
 import type { BiomeColors } from './BiomeColors.js';
 import type { SkyState } from '../EnvironmentLighting.js';
 import { chunkKey } from '../../vanilla/core/Geometry.js';
+import { CLOUD_ALTITUDE } from './environment/ReimaginedClouds.js';
 import { PostProcessor } from './post/PostProcessor.js';
 import { ShadowMap } from './post/ShadowMap.js';
 import { CAUSTIC_NOISE_UNIT, WATER_TOP_UNIT, WaterCaustics } from './WaterCaustics.js';
@@ -188,8 +189,7 @@ export class LevelRenderer {
   private shadowCacheValid = false;
   private readonly shadowCam = { x: 0, y: 0, z: 0 };
   private readonly shadowLight: [number, number, number] = [0, 1, 0];
-  private lastShadowSize = 0;
-  private readonly lastShadowMatrix = new Float32Array(16);
+  private shadowDistance = 0;
   /**
    * Waving foliage (Complementary WAVING_BLOCKS, see SectionMesher). On by default; the TAA
    * stability test turns it off because a static camera is otherwise never pixel-identical.
@@ -235,7 +235,7 @@ export class LevelRenderer {
   /** C4 water caustics (pack shadow.glsl WATER_CAUSTIC_STYLE 3). A/B probe hook. */
   causticsEnabled = true;
   private readonly caustics: WaterCaustics;
-  /** Wind clock shared with the volumetric-cloud pass (CloudParams.windTime). */
+  /** Wind clock shared with the volumetric-cloud pass (VolumetricParams.windTime). */
   cloudShadowWind: number | null = null;
   debugMode = 0;
   private readonly regionStates = new Uint16Array(5832);
@@ -318,11 +318,6 @@ export class LevelRenderer {
    */
   captureDepthForPost(): void {
     this.post.captureDepth();
-  }
-
-  /** Second snapshot AFTER the hand pass: the volumetric clouds must be occluded by the arm. */
-  captureDepthForClouds(): void {
-    this.post.capturePostHandDepth();
   }
 
   /** Allocates/resizes the HDR + bloom targets; safe to call on every window resize. */
@@ -449,7 +444,9 @@ export class LevelRenderer {
           // `empty` 只是"上次建网格时是空的"这一缓存，用于跳过开局那批空 section。玩家在
           // 空中放方块后该 section 不再是空的；只靠 dirtySections 不可靠（存盘会清掉它），
           // 所以直接看区块数据里现在有没有方块，没有才跳过。
-          if (prev?.empty && !this.sectionHasBlocks(chunk, sy)) continue;
+          // Do not build an 18³ region or invalidate both shadow maps for untouched
+          // air above the landscape. A formerly occupied section must still upload its removal.
+          if ((!prev || (prev.empty && !prev.blockEntities.length)) && !this.sectionHasBlocks(chunk, sy)) continue;
           if (this.queuedSections.has(key)) continue;
           this.queuedSections.add(key);
           this.rebuildQueue.push({ chunkX: chunk.x, chunkZ: chunk.z, sectionY: sy });
@@ -600,7 +597,6 @@ export class LevelRenderer {
     existing.empty = existing.idx.length === 0 && existing.tIdx.length === 0;
 
     this.markRegionDirty(rx, rz);
-    this.shadowCacheValid = false;
   }
 
   private markRegionDirty(rx: number, rz: number): void {
@@ -627,6 +623,8 @@ export class LevelRenderer {
    * hundred KB of memcpy for a full 4x4 chunk region; called with a per-frame budget.
    */
   private rebuildRegion(region: RegionGpu): void {
+    // Deferred region uploads can land several frames after the section became dirty.
+    this.shadowCacheValid = false;
     const gl = this.gl;
     const parts: SectionGpu[] = [];
     const baseX = region.rx * REGION_CHUNKS;
@@ -836,7 +834,8 @@ export class LevelRenderer {
   /** Previous camera used only to detect a still view (TAA jitter freeze). */
   private prevCameraForJitter: Camera | null = null;
 
-  private updateMatrices(camera: Camera): void {
+  /** Prepare the sky and world together, advancing projection jitter once per frame. */
+  updateMatrices(camera: Camera): void {
     mat4Perspective((camera.fov * Math.PI) / 180, camera.aspect, CAMERA_NEAR, CAMERA_FAR, this.proj);
     // TAA: sub-pixel projection jitter ([0,0] when disabled, keeping the Off path pixel identical).
     // Freeze the jitter while the view is still so thin edges and shadow boundaries do not crawl.
@@ -848,8 +847,8 @@ export class LevelRenderer {
     this.prevCameraForJitter = { ...camera };
     const [jx, jy] = this.post.advanceJitter(cameraMoved);
     if (jx !== 0 || jy !== 0) {
-      const w = this.gl.drawingBufferWidth || 1;
-      const h = this.gl.drawingBufferHeight || 1;
+      const w = this.post.targetWidth || 1;
+      const h = this.post.targetHeight || 1;
       this.proj[8] += (2 * jx) / w; // m02: shifts NDC x
       this.proj[9] += (2 * jy) / h; // m12: shifts NDC y
     }
@@ -1124,9 +1123,8 @@ export class LevelRenderer {
    */
   render(level: ClientLevel, camera: Camera, sky: SkyState, partialTicks: number, beforeTranslucent?: () => void): void {
     const gl = this.gl;
-    this.updateMatrices(camera);
     // Depth-difference post effects need the same clip planes the projection was built with.
-    this.post.setDepthRange(0.05, 1024);
+    this.post.setDepthRange(CAMERA_NEAR, CAMERA_FAR);
 
     // Rebuild dirty regions under a *time* budget (a full 4x4 region with dense sections is
     // several MB of memcpy + upload; six of those in one frame was a 30 ms hitch while walking).
@@ -1191,19 +1189,18 @@ export class LevelRenderer {
     this.updateSunLight(sky, rainLevel);
     this.shadowsActive = this.post.enabled && this.post.shadowsEnabled && this.post.shadowSize > 0;
     if (this.shadowsActive) {
-      // The shadow matrix is texel-snapped, so compare the *matrix* instead of the camera
-      // position: the old 2-block threshold reused a stale depth map with a fresh matrix, which
-      // made shadow edges crawl/flicker while walking.
-      this.shadow.update(camera, this.lightDir);
-      let matrixChanged = this.shadow.size !== this.lastShadowSize;
-      for (let i = 0; i < 16 && !matrixChanged; i++) {
-        if (Math.abs(this.shadow.lightViewProjection[i] - this.lastShadowMatrix[i]) > 1e-6) matrixChanged = true;
-      }
-      if (!this.shadowCacheValid || matrixChanged) {
-        this.lastShadowMatrix.set(this.shadow.lightViewProjection);
+      // Reuse the entire map/matrix pair. Do NOT update the projection until redraw:
+      // a depth map rendered from a different light view produces crawling shadows.
+      // The existing cascade blend starts at 85%: keep the camera inside its guard band.
+      const budget = this.shadow.extentOf(0) * (1 - 0.85);
+      const shift = Math.hypot(camera.x - this.shadowCam.x, camera.y - this.shadowCam.y, camera.z - this.shadowCam.z);
+      const drift = Math.hypot(this.lightDir[0] - this.shadowLight[0], this.lightDir[1] - this.shadowLight[1],
+        this.lightDir[2] - this.shadowLight[2]) * this.shadow.extentOf(0);
+      if (!this.shadowCacheValid || this.shadow.size !== this.post.shadowSize || this.shadowDistance !== this.renderDistance
+        || shift >= budget || drift >= this.shadow.cascadeTexel(0)) {
         this.renderShadowPass(camera, level);
         this.shadowCacheValid = true;
-        this.lastShadowSize = this.shadow.size;
+        this.shadowDistance = this.renderDistance;
         this.shadowCam.x = camera.x; this.shadowCam.y = camera.y; this.shadowCam.z = camera.z;
         this.shadowLight[0] = this.lightDir[0]; this.shadowLight[1] = this.lightDir[1]; this.shadowLight[2] = this.lightDir[2];
       }
@@ -1233,36 +1230,28 @@ export class LevelRenderer {
       skyLightLevel: eyeSkyLight,
     });
 
+    const frameTime = performance.now() / 1000;
+    const windTime = this.cloudShadowWind ?? frameTime;
+    const deck = this.post.cloudQuality === 'fancy';
     // Light shafts (post VOLUMETRIC_FRAG): the pack marches this frame's shadow maps, so the
     // matrices/textures must be the exact ones the shadow pass just rendered.
     if (this.shadowsActive) {
       this.post.setVolumetricSource({
         cameraX: camera.x, cameraY: camera.y, cameraZ: camera.z,
-        lightDir: [...this.sunDir],
+        lightDir: [...this.lightDir],
         shadow0: this.shadow.cascadeTexture(0),
         shadow1: this.shadow.cascadeTexture(1),
         lightViewProj0: this.shadow.cascadeMatrix(0),
         lightViewProj1: this.shadow.cascadeMatrix(1),
-        texel0: this.shadow.cascadeTexel(0),
-        texel1: this.shadow.cascadeTexel(1),
-        rain: rainLevel,
+        range: this.renderDistance * 16,
+        brightness: sky.brightness,
         eyeBrightness: Math.max(0, Math.min(1, eyeSkyLight / 15)),
-      });
-      this.post.setCloudSource({
-        cameraX: camera.x, cameraY: camera.y, cameraZ: camera.z,
-        shadow0: this.shadow.cascadeTexture(0),
-        shadow1: this.shadow.cascadeTexture(1),
-        lightViewProj0: this.shadow.cascadeMatrix(0),
-        lightViewProj1: this.shadow.cascadeMatrix(1),
-        texel0: this.shadow.cascadeTexel(0),
-        texel1: this.shadow.cascadeTexel(1),
         noise: this.textures.cloudNoise,
         sky: skyUniforms,
-        windTime: performance.now() / 1000,
+        windTime,
       });
     } else {
       this.post.setVolumetricSource(null);
-      this.post.setCloudSource(null);
     }
 
     // C4 water caustics: column map of the highest water surface + the generated gaux4.rg field.
@@ -1286,12 +1275,12 @@ export class LevelRenderer {
     const waterFlow = this.textures.blockTextureLayer('block/water_flow');
     const waves = this.post.enabled && waterStill >= 0;
     this.terrain.set2i('uWaterLayers', waves ? waterStill : -1, waves ? waterFlow : -1);
-    this.terrain.set1f('uWaveTime', this.waveTimeOverride ?? performance.now() / 1000);
+    this.terrain.set1f('uWaveTime', this.waveTimeOverride ?? frameTime);
     this.terrain.set1f('uSwayTime', this.swayEnabled ? performance.now() / 1000 : 0);
     // Cloud shadows sample the same deck/coverage field the volumetric-cloud pass traces.
-    this.terrain.set1f('uCloudAltitude', 192.33);
-    this.terrain.set1f('uCloudWind', this.cloudShadowWind ?? performance.now() / 1000);
-    this.terrain.set1i('uCloudShadows', this.cloudShadowsEnabled ? 1 : 0);
+    this.terrain.set1f('uCloudAltitude', CLOUD_ALTITUDE);
+    this.terrain.set1f('uCloudWind', windTime);
+    this.terrain.set1i('uCloudShadows', deck && this.cloudShadowsEnabled ? 1 : 0);
     // C4: caustics only run with the shader pipeline on; the samplers stay bound for both passes.
     this.terrain.set1i('uCaustics', this.causticsEnabled && this.post.enabled ? 1 : 0);
     this.terrain.set1i('uWaterTops', WATER_TOP_UNIT);
@@ -1308,10 +1297,13 @@ export class LevelRenderer {
     this.terrain.set1f('uCascadeSplit', this.shadow.extentOf(0));
     this.terrain.set3f('uSunDir', this.lightDir[0], this.lightDir[1], this.lightDir[2]);
     this.terrain.set3f('uSunColor', this.sunColor[0], this.sunColor[1], this.sunColor[2]);
-    this.terrain.set1f('uShadowTexel', this.shadow.cascadeTexel(0));
+    this.terrain.set2f('uShadowTexel', this.shadow.cascadeTexel(0), this.shadow.cascadeTexel(1));
     this.terrain.set1f('uShadowDay', this.shadowDay);
     // Water-reflection samplers must be backed by a complete 2D texture on every draw of this
     // program (WebGL validates active samplers even when uWaterReflect turns the branch off).
+    setComplementSkyUniforms(this.terrain, skyUniforms);
+    this.terrain.set1f('uBrightness', sky.brightness);
+    this.terrain.set1i('uFullPCF', this.post.quality === 'ultra' ? 1 : 0);
     this.terrain.set1i('uWaterReflect', 0);
     gl.activeTexture(gl.TEXTURE5);
     gl.bindTexture(gl.TEXTURE_2D, this.post.waterColor ?? this.post.blackTexture);
@@ -1383,20 +1375,18 @@ export class LevelRenderer {
     this.terrain.set1f('uCascadeSplit', this.shadow.extentOf(0));
     this.terrain.set3f('uSunDir', this.lightDir[0], this.lightDir[1], this.lightDir[2]);
     this.terrain.set3f('uSunColor', this.sunColor[0], this.sunColor[1], this.sunColor[2]);
-    this.terrain.set1f('uShadowTexel', this.shadow.cascadeTexel(0));
+    this.terrain.set2f('uShadowTexel', this.shadow.cascadeTexel(0), this.shadow.cascadeTexel(1));
     this.terrain.set1f('uShadowDay', this.shadowDay);
     this.terrain.set2i('uWaterLayers', waves ? waterStill : -1, waves ? waterFlow : -1);
-    this.terrain.set1f('uWaveTime', this.waveTimeOverride ?? performance.now() / 1000);
+    this.terrain.set1f('uWaveTime', this.waveTimeOverride ?? frameTime);
     this.terrain.set1f('uSwayTime', this.swayEnabled ? performance.now() / 1000 : 0);
     // Cloud shadows sample the same deck/coverage field the volumetric-cloud pass traces.
-    this.terrain.set1f('uCloudAltitude', 192.33);
-    this.terrain.set1f('uCloudWind', this.cloudShadowWind ?? performance.now() / 1000);
-    this.terrain.set1i('uCloudShadows', this.cloudShadowsEnabled ? 1 : 0);
+    this.terrain.set1f('uCloudAltitude', CLOUD_ALTITUDE);
+    this.terrain.set1f('uCloudWind', windTime);
+    this.terrain.set1i('uCloudShadows', deck && this.cloudShadowsEnabled ? 1 : 0);
     // Complementary Reimagined sky constants (ComplementSky.ts): the water reflection evaluates
     // the pack's GetSky() for rays the depth buffer cannot resolve.
     setComplementSkyUniforms(this.terrain, skyUniforms);
-    this.terrain.setMat4('uInvViewProj', this.invViewProj);
-    this.terrain.set2f('uResolution', gl.drawingBufferWidth || 1, gl.drawingBufferHeight || 1);
     const waterReflect = this.post.enabled && this.post.quality !== 'low'
       && this.post.waterColor !== null;
     this.terrain.set1i('uWaterReflect', waterReflect ? 1 : 0);
@@ -1414,6 +1404,7 @@ export class LevelRenderer {
     const skyReflectEffects = this.skyReflectionEffects && this.post.enabled
       && (this.post.quality === 'high' || this.post.quality === 'ultra');
     this.terrain.set1i('uSkyReflectEffects', skyReflectEffects ? 1 : 0);
+    this.terrain.set1i('uReflectDeck', deck ? 1 : 0);
     this.terrain.set1f('uNear', CAMERA_NEAR);
     this.terrain.set1f('uFar', CAMERA_FAR);
     this.terrain.set1f('uProjScale', this.proj[5]);

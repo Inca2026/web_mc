@@ -59,17 +59,17 @@ export class TextureManager {
     }
     this.noise = createTexture2D(gl, N, N, noise, gl.LINEAR, gl.REPEAT);
 
-    // Cloud density: tileable 5-octave value noise thresholded to the pack texture's 24%
-    // coverage (its B channel is binary), so the isosurface in CLOUD_FRAG carves the same
-    // puffy islands instead of a continuous fog sheet.
+    // Match the scale as well as coverage of lib/textures/cloud-water.png B, without
+    // shipping it. See REPORTS/REIMAGINED-2026-12-13.md for the measured transition rates.
+    const baseCells = 34;
     const NC = 256;
     const cloud = new Uint8Array(NC * NC * 4);
     const field = new Float32Array(NC * NC);
     const grids: Float32Array[] = [];
     let cseed = 0x51ed270b;
     const crnd = () => { cseed = (Math.imul(cseed, 1664525) + 1013904223) >>> 0; return cseed / 4294967296; };
-    for (let o = 0; o < 5; o++) {
-      const f = 8 << o;
+    for (let o = 0; o < 3; o++) {
+      const f = baseCells << o;
       const g = new Float32Array(f * f);
       for (let i = 0; i < g.length; i++) g[i] = crnd();
       grids.push(g);
@@ -81,7 +81,7 @@ export class TextureManager {
         let amp = 0.5;
         let norm = 0;
         for (let o = 0; o < grids.length; o++) {
-          const f = 8 << o;
+          const f = baseCells << o;
           const g = grids[o];
           const fx = (x / NC) * f;
           const fy = (y / NC) * f;
@@ -107,15 +107,12 @@ export class TextureManager {
       }
     }
     const sorted = Float32Array.from(field).sort();
-    const cut = sorted[Math.floor(sorted.length * 0.76)];
-    // One-texel soft edge around the cut keeps the isosurface from speckling at grazing angles.
-    const feather = 0.02;
+    const cut = sorted[sorted.length - 15750];
     for (let i = 0; i < field.length; i++) {
       const o = i * 4;
-      const edge = Math.max(0, Math.min(1, (field[i] - (cut - feather)) / (2 * feather)));
       cloud[o] = 128;
       cloud[o + 1] = 128;
-      cloud[o + 2] = Math.round(edge * 255);
+      cloud[o + 2] = field[i] >= cut ? 255 : 0;
       cloud[o + 3] = 128;
     }
     this.cloudNoise = createTexture2D(gl, NC, NC, cloud, gl.LINEAR, gl.REPEAT);

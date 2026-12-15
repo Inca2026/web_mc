@@ -59,6 +59,7 @@ export interface HudEffect {
 }
 
 export interface HudState {
+  thirdPerson?: boolean;
   /** Player.getHealth() rounded up = half-hearts (Hud.extractPlayerHealth 764) */
   hearts: number;
   /** Attributes.MAX_HEALTH in half-hearts */
@@ -410,7 +411,7 @@ export class Hud {
     const H = Math.ceil(h);
 
     // Hud.extractRenderState 222: crosshair first, then hotbar/health/xp, then the item name overlay.
-    this.renderCrosshair(ctx, W, H, state);
+    if (!state.thirdPerson) this.renderCrosshair(ctx, W, H, state); // Hud.java:441
     this.renderHotbar(ctx, state, W, H, drawItem);
     const hurtable = state.gamemode !== 'creative'; // gameMode.canHurtPlayer()
     if (hurtable) {

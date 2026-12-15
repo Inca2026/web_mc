@@ -238,6 +238,12 @@ const gl = await page.evaluate(() => {
 
 const idle = await measure(page, 3000);
 const walking = await walk(page, 4, SPRINT);
+// requestAnimationFrame continues even if the game loop dies. Do not publish a
+// browser refresh rate as game FPS when no geometry reached the renderer.
+if (!idle.drawsPerFrame || !walking.drawsPerFrame) {
+  await browser.close();
+  throw new Error('Invalid performance run: no scene draws during sampling');
+}
 
 const rows = [];
 const push = (label, m) => rows.push({ label, ...m });

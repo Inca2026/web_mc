@@ -19,7 +19,7 @@ import { GlProgram } from '../gl/Gl.js';
 import { Mat4Stack, normalMatrix, translate, rotateX, rotateY, rotateXYZ, scale } from '../hand/Mat4.js';
 import { buildFlatMesh, type MeshData, type SpriteAlpha } from '../hand/Mesh.js';
 import { WORLD_ITEM_VERT, WORLD_ITEM_FRAG } from './EntityShaders.js';
-import type { WorldItemFog } from './WorldItemRenderer.js';
+import type { WorldItemFog, WorldItemRenderer } from './WorldItemRenderer.js';
 import type { TextureManager } from '../TextureManager.js';
 import type { Entity } from '../../../vanilla/world/entity/Entity.js';
 
@@ -80,6 +80,7 @@ export class HeldItemRenderer {
   constructor(
     private readonly gl: WebGL2RenderingContext,
     private readonly textures: TextureManager,
+    private readonly blocks?: WorldItemRenderer,
   ) {
     this.program = new GlProgram(gl, WORLD_ITEM_VERT, WORLD_ITEM_FRAG, 'heldItem');
   }
@@ -127,10 +128,16 @@ export class HeldItemRenderer {
       if (!e || e.isRemoved()) continue;
       const dx = e.x - camera.x, dy = e.y - camera.y, dz = e.z - camera.z;
       if (dx * dx + dy * dy + dz * dz > maxDist2) continue;
-      const name = heldItemName(e);
+      const stack = (e as unknown as { getMainHandItem?: () => {
+        id?: string; item?: { namespacedId?: string; id?: number } | null;
+      } | null }).getMainHandItem?.();
+      const name = stack?.item?.namespacedId ?? stack?.id;
       if (!name) continue;
-      const part = this.ensureMesh(name);
-      if (!part) continue;
+      const entry = this.entries[name];
+      const blockParts = entry?.kind === 'block' && stack?.item?.id !== undefined
+        ? this.blocks?.heldBlockParts(stack.item.id) : undefined;
+      const flat = blockParts ? null : this.ensureMesh(name);
+      if (!flat && !blockParts) continue;
 
       if (!any) {
         any = true;
@@ -148,7 +155,6 @@ export class HeldItemRenderer {
         program.set1f('uFogRenderEnd', fog.renderEnd);
         program.set3f('uCameraPos', camera.x, camera.y, camera.z);
         gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.textures.item.texture);
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, this.textures.lightmap);
         gl.activeTexture(gl.TEXTURE0);
@@ -168,7 +174,6 @@ export class HeldItemRenderer {
       rotateY(m, 180);
       translate(m, 1 / 16, 2 / 16, -10 / 16);
       // ItemTransform.apply(THIRD_PERSON_RIGHT_HAND) then translate(-0.5, -0.5, -0.5).
-      const entry = this.entries[name];
       const t = entry?.modelLoc ? this.thirdPerson.get(entry.modelLoc) : undefined;
       if (t) {
         translate(m, t.translation[0] * 0.0625, t.translation[1] * 0.0625, t.translation[2] * 0.0625);
@@ -181,8 +186,8 @@ export class HeldItemRenderer {
       normalMatrix(this.normalMat, m);
       const loc = program.uniform('uNormalMat');
       if (loc) gl.uniformMatrix3fv(loc, false, this.normalMat);
-      const tint = part.tint ?? WHITE;
-      program.set3f('uColor', tint[0], tint[1], tint[2]);
+      const atlas = blockParts || entry?.layers?.[0]?.array === 'block' ? this.textures.block : this.textures.item;
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas.texture);
 
       gl.enable(gl.DEPTH_TEST);
       gl.depthFunc(gl.LEQUAL);
@@ -191,8 +196,13 @@ export class HeldItemRenderer {
       gl.cullFace(gl.BACK);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      gl.bindVertexArray(part.vao);
-      gl.drawElements(gl.TRIANGLES, part.count, gl.UNSIGNED_INT, 0);
+      // Grass, for example, has a tinted overlay and an untinted base.
+      for (const part of blockParts ?? [flat!]) {
+        const tint = part.tint ?? WHITE;
+        program.set3f('uColor', tint[0], tint[1], tint[2]);
+        gl.bindVertexArray(part.vao);
+        gl.drawElements(gl.TRIANGLES, part.count, gl.UNSIGNED_INT, 0);
+      }
       this.lastHeldCount++;
     }
 
@@ -284,16 +294,6 @@ export class HeldItemRenderer {
     gl.bindVertexArray(null);
     return { vao, vbo, ibo, count: mesh.indices.length };
   }
-}
-
-/** Main-hand item name ("minecraft:bow") of a mob, or "" when empty (plain or ItemStack). */
-function heldItemName(e: Entity): string {
-  const stack = (e as unknown as {
-    getMainHandItem?: () => { id?: string; item?: { namespacedId?: string } | null } | null;
-  }).getMainHandItem?.();
-  if (!stack) return '';
-  if (stack.item) return stack.item.namespacedId ?? '';
-  return stack.id ?? '';
 }
 
 // Lighting.java LEVEL entry, shared with the dropped-item pass.

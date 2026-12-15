@@ -44,7 +44,7 @@ export class OptionsScreen extends Screen {
 
     // 2-column grid of the standard option sub-screens.
     const targets: Record<string, string | null> = {
-      'options.skinCustomisation': null,
+      'options.skinCustomisation': 'skin',
       'options.sounds': 'sound',
       'options.video': 'video',
       'options.controls': 'controls',

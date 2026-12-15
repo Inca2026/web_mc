@@ -170,6 +170,8 @@ export interface ScreenDeps {
   creativeTabs?: CreativeTabData[];
   /** tags.json item table (tag id -> item ids) for the creative search "#tag" queries. */
   itemTags?: Record<string, string[]>;
+  skin?: import('../renderer/PlayerSkin.js').PlayerSkin;
+  renderSkinPreview?(size: number, turn: number, pitch: number): HTMLCanvasElement | null;
   /**
    * Renders the local player into an offscreen canvas for the survival-inventory preview.
    * `size` is the GUI-pixel height of the box, `yawRad`/`pitchRad` the two mouse-follow angles

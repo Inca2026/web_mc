@@ -94,6 +94,12 @@ try {
     const m = window.__mc;
     m.renderer.shadersEnabled = true;
     m.renderer.shaderQuality = 'high';
+    // High permits TAA, but GameOptions.taa defaults to false. Enable the feature
+    // under test explicitly and hold the same animation state for both samples.
+    m.renderer.post.taaOff = false;
+    m.renderer.waveTimeOverride = 1;
+    m.renderer.cloudShadowWind = 0;
+    m.daylightCycle = false;
     m.level.time = 6000;
     m.options.brightness = 1;
     m.options.gamemode = 'creative';
@@ -125,7 +131,6 @@ try {
   const b = readPng(await page.screenshot({ path: `${outDir}/02-taa-static-b.png` }));
   const jitterDiff = meanAbsDiff(a, b, 500, 430, 780, 640);
   check('converged frame has no flicker', jitterDiff < 3.5, `meanAbsDiff=${jitterDiff.toFixed(3)}`);
-  await ev(() => { window.__mc.renderer.swayEnabled = true; });
 
   console.log('=== 3. TAA resolves aliasing (edge energy) ===');
   const taaEnergy = edgeEnergy(a, 200, 140, 1080, 620);

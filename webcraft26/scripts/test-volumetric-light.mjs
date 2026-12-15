@@ -113,6 +113,25 @@ try {
     roofLuma < 0.02 && openLuma > 0.15 && openLuma > roofLuma * 5,
     { roofLuma: +roofLuma.toFixed(3), openLuma: +openLuma.toFixed(3) });
 
+  // composite1.glsl VdotL uses the active moon at night, not the below-horizon sun.
+  await ev(() => { window.__mc.level.time = 14500; window.__mc.player.pitch = -8; });
+  await waitTicks(page, 5);
+  const moonX = await ev(() => window.__mc.renderer.directLightState.lightDir[0]);
+  const shaftView = async (yaw, strength) => {
+    await ev(([angle, k]) => {
+      window.__mc.player.yaw = angle;
+      window.__mc.renderer.post.volumetricStrength = k;
+    }, [yaw, strength]);
+    await waitTicks(page, 4);
+    return meanLuma(readPng(await capture(page, stage.clip)));
+  };
+  const toward = await shaftView(Math.sign(moonX) * 90, 1);
+  const partial = await shaftView(Math.sign(moonX) * 90, 0.3);
+  const away = await shaftView(-Math.sign(moonX) * 90, 1);
+  check('night shafts face the moon', toward > away && moonX !== 0, { toward, away, moonX });
+  check('raw shaft radiance is independent of composite strength',
+    Math.abs(partial - toward) < 0.002, { toward, partial });
+
   // --- low sun + wall toward it: the shadowed cone must darken -------------------
   await ev((s) => {
     const m = window.__mc;

@@ -162,6 +162,26 @@ try {
   await waitTicks(page, 8);
   await sleep(350);
   savePng(await capture(page), 'shots/diag/clouds-below-on.png');
+  // Drive the real option, not just the internal diagnostics toggle.
+  for (const quality of ['off', 'fast', 'fancy']) {
+    await ev((q) => {
+      const m = window.__mc;
+      m.screens.open('video');
+      m.screens.current.children.find(c => String(c.message).includes('光影包')).onPress();
+      const cycles = m.screens.current.children.filter(c => c.constructor.name === 'CycleButton');
+      cycles[2].setValue(q);
+      m.screens.close();
+    }, quality);
+    await waitTicks(page, 5);
+    const state = await ev(() => {
+      const m = window.__mc;
+      return { option: m.options.cloudsQuality, voxel: m.cloudRenderer.quality,
+        volume: m.renderer.post.stats.clouds, gl: m.renderer.post.stats.lastGlError };
+    });
+    check(`cloud menu: ${quality}`, state.option === quality && state.voxel === quality
+      && state.volume === (quality === 'fancy') && state.gl === 0, state);
+    savePng(await capture(page), `shots/diag/clouds-menu-${quality}.png`);
+  }
   await ev(() => { window.__mc.renderer.post.cloudsStrength = 0; });
   await waitTicks(page, 4);
   savePng(await capture(page), 'shots/diag/clouds-below-off-vanilla.png');

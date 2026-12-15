@@ -43,13 +43,14 @@ try {
   await sleep(1200);
 
   const stage = await prepareStage(page, {
-    radius: 14,
+    // A nearby wall must reflect even when the entire scene is >256 blocks from world zero.
+    y: 280, radius: 14,
     floor: 'stone',
     water: { dx: -7, dz: -10, w: 14, d: 9 },
     backdrop: true,
     backdropBlock: 'white_concrete',
     time: 6000,
-    camera: { y: 242.6, z: undefined, yaw: 180, pitch: 16, fov: 70 },
+    camera: { yaw: 180, pitch: 16, fov: 70 },
   });
   // prepareStage already framed the camera except z; aim across the pool toward the wall.
   await ev((s) => {
@@ -63,9 +64,11 @@ try {
     p.prevPos.z = p.pos.z;
     p.yaw = 180;
     p.pitch = 16;
-    m.renderer.shadersEnabled = true;
+    m.setShaders(true);
     m.renderer.post.setQuality('high');
     m.renderer.swayEnabled = false;
+    m.renderer.waveTimeOverride = 1;
+    m.renderer.cloudShadowWind = 0;
     // Coloured pillars standing out of the far edge of the pool: a mirror must show them as
     // inverted shapes instead of a featureless grey wall.
     const red = m.mc.stateOf('red_concrete');
@@ -113,10 +116,11 @@ try {
   check('water layer visible in the stage', waterPixels / total > 0.04,
     { waterPixels, total, fraction: +(waterPixels / total).toFixed(3) });
 
-  // SSR hit debug (R = hit alpha, G = err, B = sample depth).
+  // SSR hit debug (R = validated hit weight).
   await ev(() => { window.__mc.renderer.debugMode = 16; });
   await waitTicks(page, 2);
   const hitPng = pixelStats(readPng(await capture(page, stage.clip ? { ...stage.clip } : undefined)));
+  savePng(await capture(page), 'shots/diag/water-ssr-hits.png');
   let hits = 0;
   for (let i = 0, p = 0; i < mask.length; i++, p += 4) {
     if (mask[i] && hitPng.data[p] > 128) hits++;
@@ -130,7 +134,7 @@ try {
   const onShot = pixelStats(readPng(await capture(page, stage.clip ? { ...stage.clip } : undefined)));
   savePng(await capture(page), 'shots/diag/water-reflect-on.png');
 
-  await ev(() => { window.__mc.renderer.shadersEnabled = false; });
+  await ev(() => { window.__mc.setShaders(false); });
   await waitTicks(page, 3);
   const offShot = pixelStats(readPng(await capture(page, stage.clip ? { ...stage.clip } : undefined)));
   savePng(await capture(page), 'shots/diag/water-reflect-off.png');
@@ -154,10 +158,26 @@ try {
   const glAfter = await ev(() => window.__mc.renderer.post.stats.lastGlError);
   check('no GL error after toggling shaders', glAfter === 0, { glAfter });
 
+  // Check the same camera after the dynamic scaler changes the 3D target size.
+  await ev(() => {
+    const m = window.__mc;
+    m.setShaders(true);
+    m.setRenderScale(0.5);
+    m.renderer.debugMode = 16;
+  });
+  await waitTicks(page, 6);
+  const scaled = readPng(await capture(page, stage.clip));
+  let scaledHits = 0;
+  for (let i = 0; i < mask.length; ++i) if (mask[i] && scaled.data[4 * i] > 128) ++scaledHits;
+  const width = await ev(() => window.__mc.renderer.post.targetWidth);
+  check('scaled target keeps the reflected wall in the pool', width === 500 && scaledHits > hits * 0.9,
+    { width, scaledHits, hits });
+  await ev(() => { window.__mc.renderer.debugMode = 0; });
+
   // Sunset glare path (GetSky glare around the sun) must also render cleanly.
   await ev(() => {
     const m = window.__mc;
-    m.renderer.shadersEnabled = true;
+    m.setShaders(true);
     m.level.time = 12000;
     m.player.yaw = 90;
     m.player.pitch = 8;

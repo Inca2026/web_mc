@@ -21,6 +21,8 @@
 // Off mode never touches a framebuffer: beginScene()/endScene() return immediately, so the
 // frame is drawn straight into the default framebuffer exactly like the pre-shader build.
 
+import type { CloudsQuality } from '../environment/CloudRenderer.js';
+import { CLOUD_ALTITUDE } from '../environment/ReimaginedClouds.js';
 import { GlProgram, mat4Invert } from '../gl/Gl.js';
 import { setComplementSkyUniforms, type ComplementSkyUniforms } from '../environment/ComplementSky.js';
 import {
@@ -38,31 +40,16 @@ export const POST_QUALITIES: readonly PostQuality[] = ['off', 'low', 'medium', '
  */
 export interface VolumetricParams {
   cameraX: number; cameraY: number; cameraZ: number;
-  /** Direction TO the sun (the pack's sunVec), used for the VdotL/vlTime terms. */
+  /** Direction to the active shadow caster (sun or moon), distinct from sky.uSunWorldDir. */
   lightDir: readonly [number, number, number];
   shadow0: WebGLTexture | null;
   shadow1: WebGLTexture | null;
   lightViewProj0: Float32Array;
   lightViewProj1: Float32Array;
-  texel0: number;
-  texel1: number;
-  rain: number;
-  /** Sky light at the camera / 15: density of the far (unshadowed) sample. */
+  /** Active world draw distance, separate from the projection clip plane. */
+  range: number;
   eyeBrightness: number;
-}
-
-/**
- * Per-frame inputs for the volumetric-cloud pass. The cloud colours live in the sky uniform
- * block (cloudColors.glsl is CPU-evaluated in ComplementSky.ts).
- */
-export interface CloudParams {
-  cameraX: number; cameraY: number; cameraZ: number;
-  shadow0: WebGLTexture | null;
-  shadow1: WebGLTexture | null;
-  lightViewProj0: Float32Array;
-  lightViewProj1: Float32Array;
-  texel0: number;
-  texel1: number;
+  brightness: number;
   noise: WebGLTexture | null;
   sky: ComplementSkyUniforms;
   /** Drift clock in seconds (1 block/s, the pack's CLOUD_SPEED_MULT 100). */
@@ -73,8 +60,6 @@ export interface CloudParams {
 const BLOOM_MIPS: Record<PostQuality, number> = { off: 0, low: 0, medium: 4, high: 5, ultra: 6 };
 /** Sun shadow map resolution per tier (task: 1024 / 2048 / 4096, 2048 default). */
 export const SHADOW_SIZES: Record<PostQuality, number> = { off: 0, low: 1024, medium: 2048, high: 2048, ultra: 4096 };
-/** CLOUD_ALT1 (common.glsl) plus the vanilla layer height offset: the volumetric slab centre. */
-const CLOUD_ALTITUDE = 192.33;
 
 interface BloomMip {
   tex: WebGLTexture;
@@ -131,15 +116,6 @@ export class PostProcessor {
   private depthCopyTex: WebGLTexture | null = null;
   private depthCopyFbo: WebGLFramebuffer | null = null;
   private depthCopied = false;
-  /**
-   * Second copy taken AFTER the first-person hand pass. The composite blends the clouds over
-   * the final colour, so they must be occluded by the arm: CLOUD_FRAG terminates against this
-   * hand-inclusive depth (the pre-hand copy would report sky behind the arm and paint clouds
-   * on top of it).
-   */
-  private depthPostHandTex: WebGLTexture | null = null;
-  private depthPostHandFbo: WebGLFramebuffer | null = null;
-  private depthPostHandCopied = false;
   /** Opaque-scene colour snapshot for the water pass's screen-space reflections. */
   private waterColorTex: WebGLTexture | null = null;
   private waterColorFbo: WebGLFramebuffer | null = null;
@@ -150,12 +126,11 @@ export class PostProcessor {
   private volHeight = 0;
   private volumetricParams: VolumetricParams | null = null;
   private volumetricUsed = false;
-  /** Half-resolution volumetric-cloud target (CLOUD_FRAG output, alpha-blended in composite). */
+  /** Scaled volumetric-cloud target (CLOUD_FRAG output, alpha-blended in composite). */
   private cloudTex: WebGLTexture | null = null;
   private cloudFbo: WebGLFramebuffer | null = null;
   private cloudWidth = 0;
   private cloudHeight = 0;
-  private cloudParams: CloudParams | null = null;
   private cloudsUsed = false;
   private ldrTex: WebGLTexture | null = null;
   private ldrFbo: WebGLFramebuffer | null = null;
@@ -196,6 +171,7 @@ export class PostProcessor {
    *  down for this display-referred pipeline (its scene sits far above 1.0, ours does not). */
   volumetricStrength = 0.3;
   /** Volumetric clouds (replaces the vanilla voxel cloud layer while active). */
+  cloudQuality: CloudsQuality = 'fancy'; // fast delegates to CloudRenderer, off draws neither
   cloudsEnabled = true;
   cloudsStrength = 1;
   /** 0 = normal, 1 = raw HDR scene, 2 = bloom only, 4 = SSAO mask (verification helper). */
@@ -354,14 +330,9 @@ export class PostProcessor {
     this.volumetricParams = params;
   }
 
-  /** Cloud colours + shadow cascades for this frame (null disables the pass). */
-  setCloudSource(params: CloudParams | null): void {
-    this.cloudParams = params;
-  }
-
   /** True when the shader path owns the cloud layer (Game skips the vanilla clouds then). */
   get cloudsHandled(): boolean {
-    return this.enabled && this.cloudsEnabled && this.cloudsStrength > 0
+    return this.enabled && this.cloudQuality === 'fancy' && this.cloudsEnabled && this.cloudsStrength > 0
       && this.qualityValue !== 'low' && this.qualityValue !== 'off'
       && this.shadowsEnabled && this.shadowSize > 0;
   }
@@ -426,11 +397,6 @@ export class PostProcessor {
     this.depthCopyTex = null;
     this.depthCopyFbo = null;
     this.depthCopied = false;
-    if (this.depthPostHandTex) gl.deleteTexture(this.depthPostHandTex);
-    if (this.depthPostHandFbo) gl.deleteFramebuffer(this.depthPostHandFbo);
-    this.depthPostHandTex = null;
-    this.depthPostHandFbo = null;
-    this.depthPostHandCopied = false;
     this.ldrFbo = null;
     this.ldrTex = null;
     this.mips = [];
@@ -530,21 +496,6 @@ export class PostProcessor {
         this.depthCopyFbo = null;
         this.depthCopyTex = null;
       }
-      // Post-hand copy for the cloud pass (same lifecycle as the pre-hand copy).
-      if (this.depthPostHandTex) gl.deleteTexture(this.depthPostHandTex);
-      if (this.depthPostHandFbo) gl.deleteFramebuffer(this.depthPostHandFbo);
-      this.depthPostHandTex = gl.createTexture()!;
-      gl.bindTexture(gl.TEXTURE_2D, this.depthPostHandTex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, this.width, this.height, 0,
-        gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      this.depthPostHandFbo = gl.createFramebuffer()!;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.depthPostHandFbo);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, this.depthPostHandTex, 0);
-      gl.drawBuffers([gl.NONE]);
     }
 
     // --- LDR intermediate for the FXAA pass
@@ -612,6 +563,8 @@ export class PostProcessor {
    * the caller keeps drawing into the default framebuffer.
    */
   beginScene(): boolean {
+    this.volumetricUsed = false;
+    this.cloudsUsed = false;
     if (!this.enabled) return false;
     this.ensureTargets();
     if (!this.sceneFbo) { this.enabled = false; return false; }
@@ -621,9 +574,6 @@ export class PostProcessor {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     this.sceneBound = true;
     this.depthCopied = false;
-    this.depthPostHandCopied = false;
-    this.volumetricUsed = false;
-    this.cloudsUsed = false;
     return true;
   }
 
@@ -648,41 +598,6 @@ export class PostProcessor {
   /** True once captureDepth() ran this frame (the composite pass samples the copy). */
   get hasDepthCopy(): boolean { return this.depthCopied && this.depthCopyTex !== null; }
 
-  /**
-   * Snapshots the depth AFTER the first-person hand pass so the volumetric clouds are occluded
-   * by the arm (the pre-hand copy only knows the world). Call from Game.render right after the
-   * hand pass, before endScene().
-   */
-  capturePostHandDepth(): void {
-    if (!this.enabled || !this.depthTextureOk || !this.sceneFbo || !this.depthCopied) return;
-    if (!this.cloudsEnabled || this.cloudsStrength <= 0) return;
-    if (!this.depthPostHandTex && this.width > 0 && this.height > 0) {
-      const gl = this.gl;
-      const tex = gl.createTexture()!;
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, this.width, this.height, 0,
-        gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      const fbo = gl.createFramebuffer()!;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, tex, 0);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo);
-      this.depthPostHandTex = tex;
-      this.depthPostHandFbo = fbo;
-    }
-    if (!this.depthPostHandFbo) return;
-    const gl = this.gl;
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.sceneFbo);
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.depthPostHandFbo);
-    gl.blitFramebuffer(0, 0, this.width, this.height, 0, 0, this.width, this.height,
-      gl.DEPTH_BUFFER_BIT, gl.NEAREST);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo);
-    this.depthPostHandCopied = true;
-  }
-
   /** Opaque-scene colour/depth snapshots for the water reflection shader (null when disabled). */
   get waterColor(): WebGLTexture | null { return this.waterColorTex; }
   get waterDepth(): WebGLTexture | null { return this.depthCopyTex; }
@@ -691,15 +606,16 @@ export class PostProcessor {
    * Scene depth for the post-composite weather pass. Weather is drawn after the volumetric
    * clouds so clouds cannot paint over rain; the default framebuffer has no scene depth, so
    * the weather shader compares its clip depth against this texture and discards occluded
-   * columns. Prefer the post-hand copy so the first-person arm occludes rain as well.
+   * columns. Use the live post-hand attachment so the first-person arm occludes rain as well.
    */
   get weatherDepth(): WebGLTexture | null {
-    if (this.depthPostHandCopied && this.depthPostHandTex) return this.depthPostHandTex;
-    return this.depthCopied ? this.depthCopyTex : null;
+    // endScene and weather both draw to other framebuffers. The live scene attachment
+    // already holds the final hand depth, so no second allocation or full-screen blit.
+    return this.depthCopied ? this.depthTex : null;
   }
   /**
    * Pre-hand scene depth (opaque world only). The weather pass takes min(both): the hand
-   * pass clears the shared depth buffer, so the post-hand copy reads 1.0 for every world
+   * pass clears the shared depth buffer, so the post-hand attachment reads 1.0 for every world
    * pixel and the rain would draw through terrain (review finding, 2026-12-06).
    */
   get weatherDepthPre(): WebGLTexture | null {
@@ -770,7 +686,7 @@ export class PostProcessor {
     gl.disable(gl.BLEND);
     gl.depthMask(false);
 
-    // TAA resolve first (the hand is drawn after endScene, so the history stays world-only), then
+    // TAA resolves the scene (including the hand) before bloom and composition, then
     // everything downstream (bloom prefilter + composite) reads the resolved colour.
     const colorTex = (this.taaEnabled && this.sceneTex) ? (this.runTaa() ?? this.sceneTex) : this.sceneTex;
     const bloom = this.mips.length > 0 ? this.runBloomChain(colorTex) : this.blackTex;
@@ -796,6 +712,10 @@ export class PostProcessor {
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.hasDepthCopy ? this.depthCopyTex : (this.depthTex ?? this.blackTex));
     this.composite.set1i('uDepth', 2);
+    // A separate depth attachment is required: the hand and terrain projections differ.
+    gl.activeTexture(gl.TEXTURE5);
+    gl.bindTexture(gl.TEXTURE_2D, this.weatherDepth ?? this.depthTex ?? this.blackTex);
+    this.composite.set1i('uHandDepth', 5);
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, volumetricTex ?? this.blackTex);
     this.composite.set1i('uVolumetric', 3);
@@ -804,6 +724,11 @@ export class PostProcessor {
     gl.bindTexture(gl.TEXTURE_2D, cloudTex ?? this.blackTex);
     this.composite.set1i('uClouds', 4);
     this.composite.set1f('uCloudStrength', cloudTex ? this.cloudsStrength : 0);
+    if (cloudTex && this.volumetricParams) {
+      this.composite.setMat4('uCloudInvViewProj', this.invViewProj);
+      this.composite.set1f('uEyeY', this.volumetricParams.cameraY);
+      this.composite.set1f('uDeckY', CLOUD_ALTITUDE);
+    }
     this.composite.set1f('uNear', this.nearPlane);
     this.composite.set1f('uFar', this.farPlane);
     this.composite.set1f('uAoRadius', this.ssaoRadius);
@@ -873,12 +798,11 @@ export class PostProcessor {
     this.volumetric.set3f('uCameraPos', params.cameraX, params.cameraY, params.cameraZ);
     this.volumetric.set3f('uLightDir', params.lightDir[0], params.lightDir[1], params.lightDir[2]);
     this.volumetric.set2f('uResolution', this.volWidth, this.volHeight);
-    this.volumetric.set1f('uFar', this.farPlane);
-    this.volumetric.set1f('uRain', params.rain);
+    this.volumetric.set1f('uFar', params.range);
+    this.volumetric.set1f('uSunHeight', params.sky.uSunWorldDir[1]);
+    this.volumetric.set1f('uBrightness', params.brightness);
+    this.volumetric.set1f('uRain', params.sky.uRainFactor);
     this.volumetric.set1f('uEyeBrightness', params.eyeBrightness);
-    this.volumetric.set1f('uStrength', this.volumetricStrength);
-    this.volumetric.set1f('uTexel0', params.texel0);
-    this.volumetric.set1f('uTexel1', params.texel1);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.activeTexture(gl.TEXTURE0);
     this.volumetricUsed = true;
@@ -924,15 +848,13 @@ export class PostProcessor {
   }
 
   /**
-   * Volumetric clouds at half resolution (CLOUD_FRAG). The slab is lit by the CPU-evaluated
+   * Quality-scaled volumetric clouds (CLOUD_FRAG). The slab is lit by the CPU-evaluated
    * cloudAmbientColor/cloudLightColor and terminates against the scene depth copy, so terrain
    * occludes it without a second depth buffer.
    */
   private runClouds(): WebGLTexture | null {
-    if (!this.cloudsEnabled || this.cloudsStrength <= 0) return null;
-    if (!this.enabled || this.qualityValue === 'low' || this.qualityValue === 'off') return null;
-    if (!this.shadowsEnabled || !this.depthTextureOk || !this.depthCopied) return null;
-    const params = this.cloudParams;
+    if (!this.cloudsHandled || !this.depthTextureOk || !this.depthCopied) return null;
+    const params = this.volumetricParams;
     if (!params || !params.noise || !params.shadow0 || !params.shadow1 || !this.depthCopyTex) return null;
     if (!this.ensureCloudTarget()) return null;
 
@@ -941,12 +863,7 @@ export class PostProcessor {
     gl.viewport(0, 0, this.cloudWidth, this.cloudHeight);
     this.clouds.use();
     gl.activeTexture(gl.TEXTURE0);
-    // Post-hand copy (hand + cleared depth elsewhere) min'd against the pre-hand copy
-    // (terrain) inside CLOUD_FRAG: neither copy alone is complete because the hand pass
-    // clears the shared depth buffer like vanilla. When the post-hand capture did not run
-    // both samplers read the pre-hand copy and min() is an identity.
-    gl.bindTexture(gl.TEXTURE_2D,
-      (this.depthPostHandCopied && this.depthPostHandTex) ? this.depthPostHandTex : this.depthCopyTex);
+    gl.bindTexture(gl.TEXTURE_2D, this.depthTex);
     this.clouds.set1i('uDepth', 0);
     gl.activeTexture(gl.TEXTURE4);
     gl.bindTexture(gl.TEXTURE_2D, this.depthCopyTex);
@@ -965,9 +882,7 @@ export class PostProcessor {
     this.clouds.setMat4('uLightViewProj1', params.lightViewProj1);
     this.clouds.set3f('uCameraPos', params.cameraX, params.cameraY, params.cameraZ);
     this.clouds.set2f('uResolution', this.cloudWidth, this.cloudHeight);
-    this.clouds.set1f('uFar', this.farPlane);
-    this.clouds.set1f('uTexel0', params.texel0);
-    this.clouds.set1f('uTexel1', params.texel1);
+    this.clouds.set3f('uLightDir', ...params.lightDir);
     this.clouds.set1f('uCloudAltitude', CLOUD_ALTITUDE);
     this.clouds.set1f('uCloudWind', params.windTime);
     setComplementSkyUniforms(this.clouds, params.sky);
@@ -977,10 +892,13 @@ export class PostProcessor {
     return this.cloudTex;
   }
 
-  /** Allocates the half-resolution cloud target (HDR when available). */
+  /** Allocates the quality-scaled cloud target (HDR when available). */
   private ensureCloudTarget(): boolean {
-    const w = Math.max(1, this.width >> 1);
-    const h = Math.max(1, this.height >> 1);
+    // Keep ultra at scene resolution. High uses 4/9 as many rays; premultiplied
+    // reconstruction and full-res hand/terrain rejection keep silhouettes intact.
+    const scale = this.qualityValue === 'ultra' ? 1 : this.qualityValue === 'high' ? 2 / 3 : 0.5;
+    const w = Math.max(1, Math.ceil(this.width * scale));
+    const h = Math.max(1, Math.ceil(this.height * scale));
     if (this.cloudTex && this.cloudFbo && this.cloudWidth === w && this.cloudHeight === h) return true;
     this.cloudWidth = w;
     this.cloudHeight = h;

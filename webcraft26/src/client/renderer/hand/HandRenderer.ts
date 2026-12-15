@@ -25,9 +25,10 @@ import {
 } from './Mat4.js';
 import {
   ARM_PIVOT_BLOCKS, LEFT_ARM_PIVOT_BLOCKS, LEFT_ARM_Z_ROT_DEG, RIGHT_ARM_Z_ROT_DEG,
-  buildBlockMesh, buildFlatMesh, buildPlayerArmMesh, buildPlayerLeftArmMesh,
+  buildBlockMesh, buildFlatMesh, armFromAvatar,
   type MeshData, type SpriteAlpha,
 } from './Mesh.js';
+import type { BakedModel } from '../entity/model/ModelBox.js';
 import { HAND_FRAG, HAND_VERT } from './HandShaders.js';
 import { SLOT_OFFHAND } from '../../../vanilla/world/entity/player/Inventory.js';
 import type { MinecraftData } from '../../../vanilla/world/level/block/state/BlockState.js';
@@ -196,12 +197,10 @@ export class HandRenderer {
   }
 
   async init(base = '/mc'): Promise<void> {
-    const [skin, itemRes, displayRes] = await Promise.all([
-      this.textures.imageTexture('entity/player/wide/steve'),
+    const [itemRes, displayRes] = await Promise.all([
       fetch(`${base}/itemmodels.json`),
       fetch(`${base}/hand/display.json`),
     ]);
-    this.skinTex = skin;
     if (itemRes.ok) {
       const json = (await itemRes.json()) as { items: Record<string, ItemEntry> };
       this.itemModels = json.items;
@@ -210,9 +209,6 @@ export class HandRenderer {
       const json = (await displayRes.json()) as { transforms: Record<string, DisplayTransform> };
       for (const [loc, t] of Object.entries(json.transforms)) this.display.set(loc, t);
     }
-
-    this.armMesh = this.upload(buildPlayerArmMesh(), 'skin');
-    this.leftArmMesh = this.upload(buildPlayerLeftArmMesh(), 'skin');
 
     // Water overlay texture: ScreenEffectRenderer uses misc/underwater.png, wrapped (UV 0..4).
     const gl = this.gl;
@@ -257,6 +253,18 @@ export class HandRenderer {
 
   // ------------------------------------------------------------------ meshes
 
+  setAvatar(texture: WebGLTexture, model: BakedModel): void {
+    for (const arm of [this.armMesh, this.leftArmMesh]) {
+      if (!arm) continue;
+      this.gl.deleteBuffer(arm.vbo);
+      this.gl.deleteBuffer(arm.ibo);
+      this.gl.deleteVertexArray(arm.vao);
+    }
+    this.skinTex = texture;
+    this.armMesh = this.upload(armFromAvatar(model, 'right'), 'skin');
+    this.leftArmMesh = this.upload(armFromAvatar(model, 'left'), 'skin');
+  }
+
   private upload(mesh: MeshData, array: GpuMesh['array']): GpuMesh {
     const gl = this.gl;
     const vao = gl.createVertexArray()!;
@@ -277,7 +285,7 @@ export class HandRenderer {
     gl.vertexAttribPointer(3, 3, gl.FLOAT, false, 36, 24);
     gl.bindVertexArray(null);
     const out: GpuMesh = { vao, vbo, ibo, count: mesh.indices.length, array };
-    this.gpuMeshes.push(out);
+    if (array !== 'skin') this.gpuMeshes.push(out);
     return out;
   }
 
@@ -696,7 +704,7 @@ export class HandRenderer {
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.skinTex);
-    this.drawGpu(mesh, 0, 0.0, [1, 1, 1, 1]);
+    this.drawGpu(mesh, 0, 0.1, [1, 1, 1, 1]);
     this.stack.pop();
   }
 

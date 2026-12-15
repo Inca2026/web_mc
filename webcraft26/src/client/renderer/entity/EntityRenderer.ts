@@ -39,6 +39,7 @@ interface LivingLike {
   yHeadRot?: number;
   yHeadRotO?: number;
   swingProgress?: number;
+  pose?(model: BakedModel): void;
   dead?: boolean;
   deathTime?: number;
   hurtTime?: number;
@@ -447,6 +448,7 @@ export abstract class EntityRenderer<T extends Entity = Entity> {
       p.x = 0; p.y = 0; p.z = 0; p.rx = 0; p.ry = 0; p.rz = 0;
     }
     if (animator) animator(model, ctx);
+    if (typeName === 'player') le.pose?.(model);
 
     // ---- entity transform ---------------------------------------------------
     // LivingEntityRenderer.setupRotations: death fall rotation about Z.

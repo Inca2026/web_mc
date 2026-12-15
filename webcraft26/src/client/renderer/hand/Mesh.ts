@@ -9,6 +9,7 @@
 //   net/minecraft/client/resources/model/cuboid/ItemModelGenerator.java (extruded sprite + side faces)
 //   net/minecraft/client/resources/model/ModelSource.ts    (baked quad layout used by this project)
 
+import type { BakedModel } from '../entity/model/ModelBox.js';
 import type { DecodedModel } from '../model/ModelSource.js';
 
 /** Interleaved vertex: pos(3) uv(2) layer(1) normal(3) = 9 floats. */
@@ -117,93 +118,30 @@ const ARM_PIVOT = { x: -5, y: 2, z: 0 };
 /** AvatarRenderer#renderHand: right arm gets +0.1 rad. */
 export const RIGHT_ARM_Z_ROT_DEG = 0.1 * (180 / Math.PI);
 
-interface BoxSpec {
-  texOffsX: number;
-  texOffsY: number;
-  minX: number; minY: number; minZ: number;
-  width: number; height: number; depth: number;
-  grow: number;
-}
-
-/** Port of ModelPart.Cube (two boxes: arm + sleeve). Returns one interleaved mesh. */
-function addCube(mb: MeshBuilder, spec: BoxSpec, texSize: number, layer: number): void {
-  const { texOffsX: xTexOffs, texOffsY: yTexOffs, grow } = spec;
-  const w = spec.width, h = spec.height, d = spec.depth;
-  const minX = (spec.minX - grow) / 16;
-  const minY = (spec.minY - grow) / 16;
-  const minZ = (spec.minZ - grow) / 16;
-  const maxX = (spec.minX + w + grow) / 16;
-  const maxY = (spec.minY + h + grow) / 16;
-  const maxZ = (spec.minZ + d + grow) / 16;
-
-  const t0 = [minX, minY, minZ];
-  const t1 = [maxX, minY, minZ];
-  const t2 = [maxX, maxY, minZ];
-  const t3 = [minX, maxY, minZ];
-  const l0 = [minX, minY, maxZ];
-  const l1 = [maxX, minY, maxZ];
-  const l2 = [maxX, maxY, maxZ];
-  const l3 = [minX, maxY, maxZ];
-
-  const u0 = xTexOffs, u1 = xTexOffs + d, u2 = xTexOffs + d + w;
-  const u22 = xTexOffs + d + w + w, u3 = xTexOffs + d + w + d, u4 = xTexOffs + d + w + d + w;
-  const v0 = yTexOffs, v1 = yTexOffs + d, v2 = yTexOffs + d + h;
-  const S = texSize;
-
-  // ModelPart.Polygon(vertices, u0, v0, u1, v1): vertices[0]=(u1,v0), [1]=(u0,v0),
-  // [2]=(u0,v1), [3]=(u1,v1); mirrored=false so no reordering.
-  const poly = (p: number[][], a: number, b: number, c: number, dd: number, dir: number) => {
-    mb.addRawQuad(
-      p,
-      [[c / S, b / S], [a / S, b / S], [a / S, dd / S], [c / S, dd / S]],
-      layer, dir,
-    );
-  };
-
-  poly([l1, l0, t0, t1], u1, v0, u2, v1, 0); // DOWN
-  poly([t2, t3, l3, l2], u2, v1, u22, v0, 1); // UP
-  poly([t0, l0, l3, t3], u0, v1, u1, v2, 4); // WEST
-  poly([t1, t0, t3, t2], u1, v1, u2, v2, 2); // NORTH
-  poly([l1, t1, t2, l2], u2, v1, u3, v2, 5); // EAST
-  poly([l0, l1, l2, l3], u3, v1, u4, v2, 3); // SOUTH
-}
-
-/**
- * Builds the wide Steve right arm + sleeve mesh. Vertex positions are in *model* units
- * (pivot/16 is applied separately from the renderer, like ModelPart.translateAndRotate).
- */
-export function buildPlayerArmMesh(): MeshData {
-  const mb = new MeshBuilder();
-  // ModelPart.Cube vertices are already /16 in addCube; the pivot is also /16 and applied by
-  // the renderer, so the cubes here are relative to the pivot.
-  addCube(mb, { texOffsX: 40, texOffsY: 16, minX: -3, minY: -2, minZ: -2, width: 4, height: 12, depth: 4, grow: 0 }, 64, 0);
-  addCube(mb, { texOffsX: 40, texOffsY: 32, minX: -3, minY: -2, minZ: -2, width: 4, height: 12, depth: 4, grow: 0.25 }, 64, 0);
-  return mb.build();
-}
-
 export const ARM_PIVOT_BLOCKS = [ARM_PIVOT.x / 16, ARM_PIVOT.y / 16, ARM_PIVOT.z / 16] as const;
+export const LEFT_ARM_PIVOT_BLOCKS = [5 / 16, 2 / 16, 0] as const;
+export const LEFT_ARM_Z_ROT_DEG = -RIGHT_ARM_Z_ROT_DEG;
 
-// ------------------------------------------------------------- Steve left arm
-
-/**
- * PlayerModel#createBaseArm for the LEFT arm (wide/classic):
- *   left_arm    CubeListBuilder.create().texOffs(32, 48).addBox(-1, -2, -2, 4, 12, 4)  PartPose.offset(5, 2, 0)
- *   left_sleeve (wide) texOffs(48, 48).addBox(-1, -2, -2, 4, 12, 4, grow 0.25)      PartPose.ZERO
- * AvatarRenderer#renderHand mirrors the arm transform for the off hand and sets zRot = -0.1 rad.
- */
-const LEFT_ARM_PIVOT = { x: 5, y: 2, z: 0 };
-export const LEFT_ARM_Z_ROT_DEG = -0.1 * (180 / Math.PI);
-
-export function buildPlayerLeftArmMesh(): MeshData {
+/** Reuse the exact PlayerModel geometry, including the cut edges of the sleeve. */
+export function armFromAvatar(model: BakedModel, side: 'right' | 'left'): MeshData {
   const mb = new MeshBuilder();
-  addCube(mb, { texOffsX: 32, texOffsY: 48, minX: -1, minY: -2, minZ: -2, width: 4, height: 12, depth: 4, grow: 0 }, 64, 0);
-  addCube(mb, { texOffsX: 48, texOffsY: 48, minX: -1, minY: -2, minZ: -2, width: 4, height: 12, depth: 4, grow: 0.25 }, 64, 0);
+  const arm = model.byName.get(`${side}_arm`)!;
+  for (const part of model.parts) {
+    if (part !== model.parts[arm] && part.parent !== arm) continue;
+    const a = part.verts;
+    for (let f = 0; f < a.length; f += 36) {
+      const ids = [f, f + 6, f + 12, f + 30];
+      const xyz = ids.map(i => [a[i], a[i + 1], a[i + 2]]);
+      const uv = ids.map(i => [a[i + 3], a[i + 4]]);
+      const u = xyz[1].map((v, i) => v - xyz[0][i]);
+      const v = xyz[2].map((v, i) => v - xyz[0][i]);
+      const normal = [u[1]*v[2] - u[2]*v[1], u[2]*v[0] - u[0]*v[2], u[0]*v[1] - u[1]*v[0]];
+      const axis = normal.map(Math.abs).indexOf(Math.max(...normal.map(Math.abs)));
+      mb.addRawQuad(xyz, uv, 0, [4, 0, 2][axis] + (normal[axis] > 0 ? 1 : 0));
+    }
+  }
   return mb.build();
 }
-
-export const LEFT_ARM_PIVOT_BLOCKS = [
-  LEFT_ARM_PIVOT.x / 16, LEFT_ARM_PIVOT.y / 16, LEFT_ARM_PIVOT.z / 16,
-] as const;
 
 // ---------------------------------------------------------------- baked block model
 

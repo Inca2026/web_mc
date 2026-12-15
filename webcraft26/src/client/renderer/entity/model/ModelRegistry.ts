@@ -23,7 +23,7 @@ export interface ModelEntry {
 
 export const MODEL_REGISTRY: Record<string, ModelEntry> = {
   zombie: { model: ZombieModel, texture: 'zombie/zombie' },
-  // Survival-inventory preview only (no other players in this build).
+  // Default texture slot shared by the inventory and local avatar.
   player: { model: PlayerModel, texture: 'player/wide/steve' },
   skeleton: { model: SkeletonModel, texture: 'skeleton/skeleton' },
   creeper: { model: CreeperModel, texture: 'creeper/creeper' },

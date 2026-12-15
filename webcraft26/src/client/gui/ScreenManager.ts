@@ -31,6 +31,7 @@ import { CreateWorldScreen } from './screens/CreateWorldScreen.js';
 import { SelectWorldScreen } from './screens/SelectWorldScreen.js';
 import { OptionsScreen } from './screens/OptionsScreen.js';
 import { VideoSettingsScreen } from './screens/options/VideoSettingsScreen.js';
+import { SkinScreen } from './screens/options/SkinScreen.js';
 import { ShaderConfigScreen } from './screens/options/ShaderConfigScreen.js';
 import { ControlsScreen } from './screens/options/ControlsScreen.js';
 import { LanguageSelectScreen } from './screens/options/LanguageSelectScreen.js';
@@ -132,6 +133,7 @@ export class ScreenManager {
       selectWorld: () => new SelectWorldScreen(e),
       createWorld: () => new CreateWorldScreen(e),
       options: () => new OptionsScreen(e),
+      skin: () => new SkinScreen(e),
       video: () => new VideoSettingsScreen(e),
       shaderConfig: () => new ShaderConfigScreen(e),
       controls: () => new ControlsScreen(e),

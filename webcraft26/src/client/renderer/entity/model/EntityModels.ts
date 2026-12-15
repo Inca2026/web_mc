@@ -10,6 +10,7 @@
 // Animation overrides are ADDITIVE on top of the baked rest pose, exactly like
 // ModelPart.offsetRotation / offsetPos in net.minecraft.client.animation.
 
+import { ALL_LAYERS, bakeAvatar } from './AvatarMesh.js';
 import {
   bakeModel, singleBoxModel, withAnimator,
   type AnimContext, type BakedModel, type BoxDef, type PartDef, type ModelDef, type PartPoseAnim,
@@ -214,15 +215,11 @@ function humanoidAnim(model: BakedModel, ctx: AnimContext): void {
   bobModelPart(leftArm, ctx.ageInTicks, -1.0);
 }
 
-/** Source: net.minecraft.client.model.player.PlayerModel (the plain HumanoidModel pose). */
-export const PlayerModel: BakedModel = withAnimator(bakeModel(humanoid(
-  64, 64,
-  B(-4, -8, -4, 8, 8, 8, 0, 0),
-  B(-4, 0, -2, 8, 12, 4, 16, 16),
-  B(-3, -2, -2, 4, 12, 4, 40, 16),
-  B(-2, 0, -2, 4, 12, 4, 0, 16),
-  0, 0, 2, 12, 5, 1.9,
-)), humanoidAnim);
+/** PlayerModel.java: independent left UV islands and child layers, unlike zombie limbs. */
+export function createPlayerModel(slim: boolean, layers: number, rgba?: Uint8ClampedArray): BakedModel {
+  return bakeAvatar(slim, layers, humanoidAnim, rgba);
+}
+export const PlayerModel = createPlayerModel(false, ALL_LAYERS);
 
 // ---------------------------------------------------------------------------
 // Humanoid armor layers (net.minecraft.client.model.HumanoidArmorModel)
