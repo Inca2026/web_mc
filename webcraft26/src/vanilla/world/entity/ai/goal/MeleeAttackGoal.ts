@@ -50,16 +50,18 @@ export class MeleeAttackGoal extends Goal {
     if (this.pathTicks > 0) this.pathTicks--;
 
     this.mob.lookAt(t, 30, 30);
-    const dx = t.getX() - this.mob.x, dz = t.getZ() - this.mob.z;
-    const dist = Math.hypot(dx, dz);
-
-    if (this.mob.isWithinMeleeAttackRange(t)) {
+    // MeleeAttackGoal.canPerformAttack (26.2): range alone is insufficient.
+    // Keep following the path when a wall separates two nearby actors.
+    const world = this.mob.getWorld();
+    if (this.mob.isWithinMeleeAttackRange(t) && (world?.hasLineOfSight?.(
+      this.mob.x, this.mob.getEyeY(), this.mob.z, t.getX(), t.getY() + t.getEyeHeight(), t.getZ(),
+    ) ?? true)) {
       if (this.attackTicks <= 0) {
         this.mob.doHurtTarget(t);
         this.attackTicks = 20;
       }
     } else {
-      // direct steering guarantees a monotonic approach on open terrain
+      // PathNavigation.tick resolves this destination after goal selection.
       this.mob.getMoveControl().setWantedPosition(t.getX(), t.getY(), t.getZ(), this.speedModifier);
       if (this.pathTicks <= 0) {
         this.mob.getNavigation().moveToEntity(t, this.speedModifier);
