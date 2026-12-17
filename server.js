@@ -13,7 +13,7 @@ const ASSETS_FLAG = path.join(APP_DIR, 'public', 'mc', '.ready');
 
 const upload = multer({
   dest: '/tmp/uploads/',
-  limits: { fileSize: 150 * 1024 * 1024 } // Allow up to 150 MB .jar files
+  limits: { fileSize: 150 * 1024 * 1024 }
 });
 
 let buildLogs = '';
@@ -113,7 +113,7 @@ app.get(['/', '/setup'], (req, res) => {
             btn.textContent = 'Retry Upload';
             pBar.style.background = '#da3633';
             pText.textContent = 'Network Connection Lost';
-            logs.textContent += 'ERROR: Upload connection dropped (check file size or network).\\n';
+            logs.textContent += 'ERROR: Upload connection dropped.\\n';
           };
 
           xhr.send(fd);
@@ -130,7 +130,7 @@ app.get(['/', '/setup'], (req, res) => {
                 pText.textContent = '100% — Done! Launching...';
                 logs.textContent += '\\nBuild complete! Redirecting to game...';
                 setTimeout(() => location.href = '/', 1000);
-              } else if (!st.building && st.logs.includes('ERROR') || st.logs.includes('failed')) {
+              } else if (!st.building && (st.logs.includes('ERROR') || st.logs.includes('failed'))) {
                 clearInterval(poll);
                 btn.disabled = false;
                 btn.textContent = 'Retry Upload';
@@ -160,11 +160,14 @@ app.post('/setup/upload', upload.single('jar'), (req, res) => {
 
   setImmediate(() => {
     try {
-      const zip = new AdmZip(req.file.path);
+      const savedJarPath = '/tmp/client-26.2.jar';
+      fs.copyFileSync(req.file.path, savedJarPath);
+      fs.unlinkSync(req.file.path);
+
+      const zip = new AdmZip(savedJarPath);
       const extractTarget = '/tmp/mc-extracted';
       fs.rmSync(extractTarget, { recursive: true, force: true });
       zip.extractAllTo(extractTarget, true);
-      fs.unlinkSync(req.file.path);
 
       const mcAssetsPath = path.join(extractTarget, 'assets', 'minecraft');
       if (!fs.existsSync(mcAssetsPath)) {
@@ -176,7 +179,11 @@ app.post('/setup/upload', upload.single('jar'), (req, res) => {
       buildLogs += 'Found assets/minecraft! Running npm run assets && npm run build...\\n';
       const child = exec('npm run assets && npm run build', {
         cwd: APP_DIR,
-        env: { ...process.env, MC_ASSETS: mcAssetsPath }
+        env: {
+          ...process.env,
+          MC_ASSETS: mcAssetsPath,
+          MC_JAR: savedJarPath
+        }
       });
 
       child.stdout.on('data', (d) => { buildLogs += d; });
