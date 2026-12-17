@@ -1,19 +1,16 @@
 FROM node:22-slim
 
-WORKDIR /app
+WORKDIR /repo
 
-# Copy package files and install dependencies
-COPY webcraft26/package*.json ./
-RUN npm install
+# Install lightweight upload/server tools in root
+RUN npm init -y && npm install express multer adm-zip
 
-# Copy the rest of the webcraft26 source code
-COPY webcraft26/ ./
+# Copy the webcraft26 folder and install its dependencies
+COPY webcraft26/ ./webcraft26/
+RUN cd webcraft26 && npm install
 
-# Build the production static bundle
-RUN npm run build
-
-# Install a lightweight static web server to serve the dist/ folder
-RUN npm install -g serve
+# Copy the root server script
+COPY server.js ./server.js
 
 EXPOSE 8080
-CMD ["serve", "-s", "dist", "-l", "8080"]
+CMD ["node", "server.js"]
