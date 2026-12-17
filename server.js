@@ -155,16 +155,17 @@ app.post('/setup/upload', upload.single('jar'), (req, res) => {
   if (isBuilding) return res.status(409).send('Build already running.');
 
   isBuilding = true;
-  buildLogs = 'Received ' + req.file.originalname + '. Extracting assets/minecraft...\\n';
+  buildLogs = 'Received ' + req.file.originalname + '. Saving to exact MC_JAR path...\\n';
   res.status(200).send('Started');
 
   setImmediate(() => {
     try {
-      const savedJarPath = '/tmp/client-26.2.jar';
-      fs.copyFileSync(req.file.path, savedJarPath);
+      const exactJarPath = '/repo/_src/thirdparty/thirdparty/client-26.2.jar';
+      fs.mkdirSync(path.dirname(exactJarPath), { recursive: true });
+      fs.copyFileSync(req.file.path, exactJarPath);
       fs.unlinkSync(req.file.path);
 
-      const zip = new AdmZip(savedJarPath);
+      const zip = new AdmZip(exactJarPath);
       const extractTarget = '/tmp/mc-extracted';
       fs.rmSync(extractTarget, { recursive: true, force: true });
       zip.extractAllTo(extractTarget, true);
@@ -182,7 +183,7 @@ app.post('/setup/upload', upload.single('jar'), (req, res) => {
         env: {
           ...process.env,
           MC_ASSETS: mcAssetsPath,
-          MC_JAR: savedJarPath
+          MC_JAR: exactJarPath
         }
       });
 
