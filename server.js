@@ -8,8 +8,10 @@ const { exec } = require('child_process');
 const app = express();
 const PORT = 8080;
 const APP_DIR = path.join(__dirname, 'webcraft26');
+const PUBLIC_MC = path.join(APP_DIR, 'public', 'mc');
 const DIST_DIR = path.join(APP_DIR, 'dist');
-const ASSETS_FLAG = path.join(APP_DIR, 'public', 'mc', '.ready');
+const DIST_MC = path.join(DIST_DIR, 'mc');
+const ASSETS_FLAG = path.join(DIST_MC, '.ready');
 
 const upload = multer({
   dest: '/tmp/uploads/',
@@ -23,6 +25,13 @@ function isReady() {
   return fs.existsSync(ASSETS_FLAG) && fs.existsSync(path.join(DIST_DIR, 'index.html'));
 }
 
+// Allow resetting setup if needed
+app.get('/setup/reset', (req, res) => {
+  fs.rmSync(ASSETS_FLAG, { force: true });
+  res.redirect('/setup');
+});
+
+// Serve built game if ready
 app.use((req, res, next) => {
   if (isReady() && !req.path.startsWith('/setup')) {
     return express.static(DIST_DIR)(req, res, next);
@@ -190,14 +199,20 @@ app.post('/setup/upload', upload.single('jar'), (req, res) => {
       child.stdout.on('data', (d) => { buildLogs += d; });
       child.stderr.on('data', (d) => { buildLogs += d; });
       child.on('close', (code) => {
-        isBuilding = false;
         if (code === 0) {
-          fs.mkdirSync(path.dirname(ASSETS_FLAG), { recursive: true });
+          // Ensure all generated public/mc files are copied into dist/mc
+          if (fs.existsSync(PUBLIC_MC)) {
+            fs.mkdirSync(DIST_MC, { recursive: true });
+            fs.cpSync(PUBLIC_MC, DIST_MC, { recursive: true, force: true });
+          }
+          const files = fs.existsSync(DIST_MC) ? fs.readdirSync(DIST_MC) : [];
+          buildLogs += '\\nGenerated dist/mc files: ' + files.join(', ') + '\\n';
           fs.writeFileSync(ASSETS_FLAG, 'ok');
-          buildLogs += '\\nSUCCESS! Ready to play.\\n';
+          buildLogs += 'SUCCESS! Ready to play.\\n';
         } else {
           buildLogs += '\\nBuild failed with exit code ' + code + '\\n';
         }
+        isBuilding = false;
       });
     } catch (err) {
       isBuilding = false;
