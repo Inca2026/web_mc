@@ -11,16 +11,18 @@ const APP_DIR = path.join(__dirname, 'webcraft26');
 const DIST_DIR = path.join(APP_DIR, 'dist');
 const ASSETS_FLAG = path.join(APP_DIR, 'public', 'mc', '.ready');
 
-const upload = multer({ dest: '/tmp/uploads/' });
+const upload = multer({
+  dest: '/tmp/uploads/',
+  limits: { fileSize: 150 * 1024 * 1024 } // Allow up to 150 MB .jar files
+});
+
 let buildLogs = '';
 let isBuilding = false;
 
-// Check if assets have already been imported and built
 function isReady() {
   return fs.existsSync(ASSETS_FLAG) && fs.existsSync(path.join(DIST_DIR, 'index.html'));
 }
 
-// Serve built game if ready
 app.use((req, res, next) => {
   if (isReady() && !req.path.startsWith('/setup')) {
     return express.static(DIST_DIR)(req, res, next);
@@ -28,7 +30,6 @@ app.use((req, res, next) => {
   next();
 });
 
-// Setup / Upload UI
 app.get(['/', '/setup'], (req, res) => {
   if (isReady() && req.path === '/') return res.sendFile(path.join(DIST_DIR, 'index.html'));
   res.send(`
@@ -38,49 +39,107 @@ app.get(['/', '/setup'], (req, res) => {
       <title>WebMC 26.2 — Server Setup</title>
       <style>
         body { background:#0d1117; color:#e6edf3; font-family:system-ui,sans-serif; display:flex; align-items:center; justify-content:center; height:100vh; margin:0; }
-        .box { background:#161b22; border:1px solid #30363d; border-radius:14px; padding:32px; max-width:500px; width:90%; text-align:center; }
+        .box { background:#161b22; border:1px solid #30363d; border-radius:14px; padding:32px; max-width:520px; width:90%; text-align:center; }
         h2 { color:#58a6ff; margin-top:0; }
-        input[type=file] { margin:16px 0; padding:10px; background:#0d1117; border:1px solid #30363d; border-radius:8px; color:#fff; width:100%; }
+        input[type=file] { margin:14px 0; padding:10px; background:#0d1117; border:1px solid #30363d; border-radius:8px; color:#fff; width:100%; box-sizing:border-box; }
         button { background:#238636; color:#fff; border:none; padding:12px 20px; border-radius:8px; font-weight:bold; cursor:pointer; width:100%; font-size:1rem; }
-        button:hover { background:#2ea043; }
-        pre { background:#0d1117; color:#8b949e; text-align:left; padding:12px; border-radius:8px; max-height:180px; overflow:auto; font-size:0.8rem; margin-top:16px; }
+        button:disabled { background:#21262d; color:#8b949e; cursor:not-allowed; }
+        .progress-wrap { width:100%; background:#0d1117; border:1px solid #30363d; border-radius:8px; height:22px; margin-top:14px; overflow:hidden; position:relative; }
+        .progress-bar { height:100%; width:0%; background:#1f6feb; transition:width 0.15s; }
+        .progress-text { position:absolute; inset:0; font-size:0.78rem; line-height:22px; font-weight:bold; color:#fff; text-shadow:0 1px 2px #000; }
+        pre { background:#0d1117; color:#8b949e; text-align:left; padding:12px; border-radius:8px; height:170px; overflow:auto; font-size:0.78rem; margin-top:14px; white-space:pre-wrap; }
       </style>
     </head>
     <body>
       <div class="box">
         <h2>WebMC 26.2 — Upload Client .jar</h2>
-        <p style="color:#8b949e;font-size:0.9rem;">Upload your Minecraft <b>26.2.jar</b> once. The server will extract the assets, build the game, and launch automatically.</p>
+        <p style="color:#8b949e;font-size:0.88rem;">Select your Minecraft <b>26.2.jar</b> once. It will upload, extract assets, and build the game automatically.</p>
         <form id="uploadForm">
           <input type="file" id="jarFile" name="jar" accept=".jar,.zip" required />
           <button type="submit" id="btn">Upload & Deploy Game</button>
         </form>
+        <div class="progress-wrap">
+          <div class="progress-bar" id="pBar"></div>
+          <div class="progress-text" id="pText">0% — Idle</div>
+        </div>
         <pre id="logs">Waiting for 26.2.jar upload...</pre>
       </div>
       <script>
         const form = document.getElementById('uploadForm');
         const logs = document.getElementById('logs');
         const btn = document.getElementById('btn');
+        const pBar = document.getElementById('pBar');
+        const pText = document.getElementById('pText');
 
-        form.onsubmit = async (e) => {
+        form.onsubmit = (e) => {
           e.preventDefault();
+          const file = document.getElementById('jarFile').files[0];
+          if (!file) return;
+
           btn.disabled = true;
-          btn.textContent = 'Uploading & Building (takes ~30s)...';
-          logs.textContent = 'Uploading .jar to server...\\n';
+          btn.textContent = 'Uploading...';
+          logs.textContent = 'Starting upload (' + (file.size / 1048576).toFixed(1) + ' MB)...\\n';
+
           const fd = new FormData();
-          fd.append('jar', document.getElementById('jarFile').files[0]);
-          const res = await fetch('/setup/upload', { method: 'POST', body: fd });
-          if (!res.ok) { logs.textContent += await res.text(); btn.disabled = false; return; }
-          const poll = setInterval(async () => {
-            const st = await (await fetch('/setup/status')).json();
-            logs.textContent = st.logs;
-            logs.scrollTop = logs.scrollHeight;
-            if (st.ready) {
-              clearInterval(poll);
-              logs.textContent += '\\nBuild complete! Launching game...';
-              setTimeout(() => location.href = '/', 1000);
+          fd.append('jar', file);
+
+          const xhr = new XMLHttpRequest();
+          xhr.open('POST', '/setup/upload', true);
+
+          xhr.upload.onprogress = (ev) => {
+            if (ev.lengthComputable) {
+              const pct = Math.round((ev.loaded / ev.total) * 100);
+              pBar.style.width = pct + '%';
+              pText.textContent = pct < 100 ? 'Uploading: ' + pct + '%' : 'Upload Complete — Building Game...';
             }
-          }, 1500);
+          };
+
+          xhr.onload = () => {
+            if (xhr.status !== 200) {
+              btn.disabled = false;
+              btn.textContent = 'Retry Upload';
+              pBar.style.background = '#da3633';
+              pText.textContent = 'Upload Error (' + xhr.status + ')';
+              logs.textContent += 'SERVER ERROR: ' + xhr.responseText + '\\n';
+              return;
+            }
+            btn.textContent = 'Building Game on Server...';
+            pBar.style.background = '#238636';
+            startPolling();
+          };
+
+          xhr.onerror = () => {
+            btn.disabled = false;
+            btn.textContent = 'Retry Upload';
+            pBar.style.background = '#da3633';
+            pText.textContent = 'Network Connection Lost';
+            logs.textContent += 'ERROR: Upload connection dropped (check file size or network).\\n';
+          };
+
+          xhr.send(fd);
         };
+
+        function startPolling() {
+          const poll = setInterval(async () => {
+            try {
+              const st = await (await fetch('/setup/status')).json();
+              logs.textContent = st.logs;
+              logs.scrollTop = logs.scrollHeight;
+              if (st.ready) {
+                clearInterval(poll);
+                pText.textContent = '100% — Done! Launching...';
+                logs.textContent += '\\nBuild complete! Redirecting to game...';
+                setTimeout(() => location.href = '/', 1000);
+              } else if (!st.building && st.logs.includes('ERROR') || st.logs.includes('failed')) {
+                clearInterval(poll);
+                btn.disabled = false;
+                btn.textContent = 'Retry Upload';
+                pBar.style.background = '#da3633';
+                pText.textContent = 'Build Failed (See Logs)';
+              }
+            } catch (err) {}
+          }, 1500);
+        }
       </script>
     </body>
     </html>
@@ -92,49 +151,51 @@ app.get('/setup/status', (req, res) => {
 });
 
 app.post('/setup/upload', upload.single('jar'), (req, res) => {
-  if (!req.file) return res.status(400).send('No file uploaded.');
-  if (isBuilding) return res.status(409).send('Build already in progress.');
+  if (!req.file) return res.status(400).send('No file received.');
+  if (isBuilding) return res.status(409).send('Build already running.');
 
   isBuilding = true;
-  buildLogs = 'Extracting assets/minecraft from uploaded .jar...\\n';
-  res.send('Started');
+  buildLogs = 'Received ' + req.file.originalname + '. Extracting assets/minecraft...\\n';
+  res.status(200).send('Started');
 
-  try {
-    const zip = new AdmZip(req.file.path);
-    const extractTarget = '/tmp/mc-extracted';
-    fs.rmSync(extractTarget, { recursive: true, force: true });
-    zip.extractAllTo(extractTarget, true);
-    fs.unlinkSync(req.file.path);
+  setImmediate(() => {
+    try {
+      const zip = new AdmZip(req.file.path);
+      const extractTarget = '/tmp/mc-extracted';
+      fs.rmSync(extractTarget, { recursive: true, force: true });
+      zip.extractAllTo(extractTarget, true);
+      fs.unlinkSync(req.file.path);
 
-    const mcAssetsPath = path.join(extractTarget, 'assets', 'minecraft');
-    if (!fs.existsSync(mcAssetsPath)) {
-      buildLogs += 'ERROR: Could not find assets/minecraft inside that .jar!\\n';
-      isBuilding = false;
-      return;
-    }
-
-    buildLogs += 'Running npm run assets && npm run build...\\n';
-    const child = exec('npm run assets && npm run build', {
-      cwd: APP_DIR,
-      env: { ...process.env, MC_ASSETS: mcAssetsPath }
-    });
-
-    child.stdout.on('data', (d) => { buildLogs += d; });
-    child.stderr.on('data', (d) => { buildLogs += d; });
-    child.on('close', (code) => {
-      isBuilding = false;
-      if (code === 0) {
-        fs.mkdirSync(path.dirname(ASSETS_FLAG), { recursive: true });
-        fs.writeFileSync(ASSETS_FLAG, 'ok');
-        buildLogs += '\\nSUCCESS! Ready to play.\\n';
-      } else {
-        buildLogs += `\\nBuild failed with exit code ${code}\\n`;
+      const mcAssetsPath = path.join(extractTarget, 'assets', 'minecraft');
+      if (!fs.existsSync(mcAssetsPath)) {
+        buildLogs += 'ERROR: Could not find assets/minecraft inside that .jar!\\n';
+        isBuilding = false;
+        return;
       }
-    });
-  } catch (err) {
-    isBuilding = false;
-    buildLogs += 'Error: ' + err.message + '\\n';
-  }
+
+      buildLogs += 'Found assets/minecraft! Running npm run assets && npm run build...\\n';
+      const child = exec('npm run assets && npm run build', {
+        cwd: APP_DIR,
+        env: { ...process.env, MC_ASSETS: mcAssetsPath }
+      });
+
+      child.stdout.on('data', (d) => { buildLogs += d; });
+      child.stderr.on('data', (d) => { buildLogs += d; });
+      child.on('close', (code) => {
+        isBuilding = false;
+        if (code === 0) {
+          fs.mkdirSync(path.dirname(ASSETS_FLAG), { recursive: true });
+          fs.writeFileSync(ASSETS_FLAG, 'ok');
+          buildLogs += '\\nSUCCESS! Ready to play.\\n';
+        } else {
+          buildLogs += '\\nBuild failed with exit code ' + code + '\\n';
+        }
+      });
+    } catch (err) {
+      isBuilding = false;
+      buildLogs += 'ERROR: ' + err.message + '\\n';
+    }
+  });
 });
 
-app.listen(PORT, () => console.log('WebMC Setup & Game Server running on port ' + PORT));
+app.listen(PORT, '0.0.0.0', () => console.log('WebMC Setup & Game Server listening on 0.0.0.0:' + PORT));
